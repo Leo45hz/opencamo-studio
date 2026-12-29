@@ -2,7 +2,10 @@ mod fluent;
 
 use crate::net::{ConnectionTarget, LinkStats, StreamClient, WifiDiscovery};
 use crate::output::obs_srt::{ObsEncoder, ObsSrtOutput};
-use crate::output::virtual_cam::VirtualCamOutput;
+use crate::output::virtual_cam::{
+    install_opencamo_webcam_driver, is_virtual_cam_driver_installed,
+    uninstall_opencamo_webcam_driver, VirtualCamOutput,
+};
 use crate::protocol::{CameraControlCommand, DeviceTelemetry, VideoCodec, DEFAULT_TCP_PORT};
 use crate::usb::UsbMonitor;
 use crate::video::decoder::{probe_ffmpeg, HwAccelMode, VideoDecoder};
@@ -108,6 +111,7 @@ pub struct OpenCamoApp {
     obs_port: u16,
     obs_bitrate_mbps: f32,
     virtual_cam: Option<VirtualCamOutput>,
+    vcam_driver_installed: bool,
     show_clean_feed: bool,
 
     // UI state
@@ -126,6 +130,12 @@ impl OpenCamoApp {
 
         let ffmpeg_version = probe_ffmpeg();
         let saved_adj = load_saved_adjustments().unwrap_or_default();
+        let vcam_driver_installed = is_virtual_cam_driver_installed();
+        let initial_vcam = if vcam_driver_installed {
+            VirtualCamOutput::start().ok()
+        } else {
+            None
+        };
 
         Self {
             usb_monitor: UsbMonitor::start(),
@@ -173,7 +183,8 @@ impl OpenCamoApp {
             obs_encoder: ObsEncoder::NvencH264,
             obs_port: 49200,
             obs_bitrate_mbps: 35.0,
-            virtual_cam: None,
+            virtual_cam: initial_vcam,
+            vcam_driver_installed,
             show_clean_feed: false,
 
             right_tab: RightTab::Camera,
@@ -328,10 +339,10 @@ impl OpenCamoApp {
             return;
         }
 
-        match VirtualCamOutput::start(3840, 2160) {
+        match VirtualCamOutput::start() {
             Ok(vc) => {
                 self.virtual_cam = Some(vc);
-                self.set_toast("Cámara Virtual activa (Unity Video Capture)");
+                self.set_toast("Webcam 'OpenCamo Studio' activa en OBS / Discord / Zoom");
             }
             Err(e) => {
                 self.set_toast(format!("Error Cámara Virtual: {e}"));
@@ -734,87 +745,121 @@ impl eframe::App for OpenCamoApp {
                             }
                         });
 
-                        // CARD 2: Direct OBS Studio SRT Output
+                        // CARD 2: Native Windows Webcam ("OpenCamo Studio" — just like Camo!)
+                        win11_card(ui, |ui| {
+                            let mut vcam_on = self.virtual_cam.is_some();
+                            let vcam_sub = if !self.vcam_driver_installed {
+                                "Instala el driver una vez para aparecer como webcam".to_string()
+                            } else {
+                                match &self.virtual_cam {
+                                    Some(vc) => format!("Visible como 'OpenCamo Studio' · {} frames", vc.frames_sent),
+                                    None => "Aparece en OBS, Discord, Zoom, Chrome".to_string(),
+                                }
+                            };
+                            if win11_toggle_row(
+                                ui,
+                                "Webcam Windows (OpenCamo Studio)",
+                                Some(&vcam_sub),
+                                &mut vcam_on,
+                            ) {
+                                self.set_virtual_cam(vcam_on);
+                            }
+
+                            if !self.vcam_driver_installed {
+                                ui.add_space(4.0);
+                                if win11_accent_button_sized(
+                                    ui,
+                                    "Instalar webcam 'OpenCamo Studio' (1 clic)",
+                                    Vec2::new(ui.available_width(), 30.0),
+                                )
+                                .clicked()
+                                {
+                                    match install_opencamo_webcam_driver() {
+                                        Ok(_) => {
+                                            self.vcam_driver_installed =
+                                                is_virtual_cam_driver_installed();
+                                            self.set_virtual_cam(true);
+                                            self.set_toast(
+                                                "¡Listo! Ya sales como cámara 'OpenCamo Studio' en OBS y Discord",
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.set_toast(format!("Error instalando webcam: {e}"));
+                                        }
+                                    }
+                                }
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("✓ Registrada como 'OpenCamo Studio'")
+                                            .size(11.0)
+                                            .color(SUCCESS),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Desinstalar").clicked() {
+                                            self.virtual_cam = None;
+                                            if uninstall_opencamo_webcam_driver().is_ok() {
+                                                self.vcam_driver_installed = false;
+                                                self.set_toast("Webcam desinstalada de Windows");
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                        });
+
+                        // CARD 3: Direct OBS Studio SRT Output & GPU Decoder
                         win11_card(ui, |ui| {
                             let mut obs_on = self.obs_output.is_some();
                             if win11_toggle_row(
                                 ui,
-                                "Salida Directa OBS (SRT)",
-                                Some("Sin plugins · Ultra baja latencia"),
+                                "Salida Extra OBS (SRT)",
+                                Some("Opcional si no usas la Webcam"),
                                 &mut obs_on,
                             ) {
                                 self.set_obs_output(obs_on);
                             }
 
-                            ui.add_space(4.0);
-                            ui.label(text_caption("Codificador de salida"));
-                            egui::ComboBox::from_id_salt("win11_obs_enc")
-                                .selected_text(self.obs_encoder.label())
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    for enc in [
-                                        ObsEncoder::NvencH264,
-                                        ObsEncoder::NvencHevc,
-                                        ObsEncoder::X264Cpu,
-                                    ] {
-                                        ui.selectable_value(&mut self.obs_encoder, enc, enc.label());
-                                    }
-                                });
+                            if obs_on {
+                                ui.add_space(4.0);
+                                ui.label(text_caption("Codificador de salida"));
+                                egui::ComboBox::from_id_salt("win11_obs_enc")
+                                    .selected_text(self.obs_encoder.label())
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for enc in [
+                                            ObsEncoder::NvencH264,
+                                            ObsEncoder::NvencHevc,
+                                            ObsEncoder::X264Cpu,
+                                        ] {
+                                            ui.selectable_value(&mut self.obs_encoder, enc, enc.label());
+                                        }
+                                    });
 
-                            let br_label = format!("{:.0} Mbps", self.obs_bitrate_mbps);
-                            win11_slider(
-                                ui,
-                                "Bitrate hacia OBS",
-                                &br_label,
-                                &mut self.obs_bitrate_mbps,
-                                8.0..=80.0,
-                                false,
-                            );
+                                let br_label = format!("{:.0} Mbps", self.obs_bitrate_mbps);
+                                win11_slider(
+                                    ui,
+                                    "Bitrate hacia OBS",
+                                    &br_label,
+                                    &mut self.obs_bitrate_mbps,
+                                    8.0..=80.0,
+                                    false,
+                                );
 
-                            let obs_url = format!(
-                                "srt://127.0.0.1:{}?mode=caller&latency=20",
-                                self.obs_port
-                            );
-                            egui::Frame::NONE
-                                .fill(BG_WELL)
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(&obs_url)
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(ACCENT),
-                                    );
-                                });
-
-                            if win11_accent_button_sized(
-                                ui,
-                                "Copiar URL para OBS",
-                                Vec2::new(ui.available_width(), 28.0),
-                            )
-                            .clicked()
-                            {
-                                ctx.copy_text(obs_url);
-                                self.set_toast("URL SRT copiada — pégala en OBS (Fuente multimedia)");
-                            }
-                        });
-
-                        // CARD 3: Virtual Camera & GPU Decoder
-                        win11_card(ui, |ui| {
-                            let mut vcam_on = self.virtual_cam.is_some();
-                            let vcam_sub = match &self.virtual_cam {
-                                Some(vc) => format!("Activa · {} frames", vc.frames_sent),
-                                None => "Discord, Zoom, Meet (UnityCapture)".to_string(),
-                            };
-                            if win11_toggle_row(
-                                ui,
-                                "Cámara Virtual Windows",
-                                Some(&vcam_sub),
-                                &mut vcam_on,
-                            ) {
-                                self.set_virtual_cam(vcam_on);
+                                let obs_url = format!(
+                                    "srt://127.0.0.1:{}?mode=caller&latency=20",
+                                    self.obs_port
+                                );
+                                if win11_accent_button_sized(
+                                    ui,
+                                    "Copiar URL SRT para OBS",
+                                    Vec2::new(ui.available_width(), 28.0),
+                                )
+                                .clicked()
+                                {
+                                    ctx.copy_text(obs_url);
+                                    self.set_toast("URL SRT copiada");
+                                }
                             }
 
                             ui.separator();

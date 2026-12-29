@@ -1,11 +1,17 @@
-//! Pure-Rust Windows Virtual Camera sender compatible with the open-source MIT
-//! UnityCapture DirectShow filter (`UnityCapture_SharedMemData`).
+//! Native Windows DirectShow Virtual Webcam output ("OpenCamo Studio") powered by
+//! the MIT-licensed UnityCapture DirectShow filter (`UnityCaptureFilter64.dll`).
 //!
-//! Once UnityCapture's DirectShow filter is installed (`Install.bat`), any Windows app
-//! (Discord, Zoom, Google Meet, Microsoft Teams, OBS Studio) sees "Unity Video Capture"
-//! as a native webcam fed at up to 4K 60fps directly from OpenCamo Studio!
+//! Matches `Source/shared.inl` from `schellingb/UnityCapture` byte-for-byte:
+//! - Mutex:  `UnityCapture_Mutx`
+//! - Want:   `UnityCapture_Want`
+//! - Sent:   `UnityCapture_Sent`
+//! - Memory: `UnityCapture_Data` (`sizeof(SharedMemHeader) + MAX_SHARED_IMAGE_SIZE`)
+//! - Stride: `width` (in pixels, NOT bytes!)
+//! - Rows:   Bottom-up RGBA8 for DirectShow DIB orientation.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[cfg(windows)]
 use std::ffi::OsStr;
@@ -25,16 +31,19 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, ReleaseMutex, SetEvent, WaitForSingleObject,
 };
 
+/// Exact constant from `UnityCapture/Source/shared.inl`: `3840 * 2160 * 4 * sizeof(short)`
+const MAX_SHARED_IMAGE_SIZE: usize = 3840 * 2160 * 4 * 2; // 66,355,200 bytes
+
 #[repr(C)]
 struct SharedMemHeader {
     max_size: u32,
     width: i32,
     height: i32,
-    stride: i32,
-    format: i32,     // 0 = FORMAT_UINT8 (RGBA)
+    stride: i32,     // IN PIXELS (`width`), per UnityCaptureFilter.cpp line 585!
+    format: i32,     // 0 = FORMAT_UINT8 (RGBA8)
     resizemode: i32, // 1 = RESIZEMODE_LINEAR
-    mirrormode: i32, // 0 = disabled
-    timeout: i32,    // ms
+    mirrormode: i32, // 0 = MIRRORMODE_DISABLED
+    timeout: i32,    // ms before showing "sending stopped"
 }
 
 pub struct VirtualCamOutput {
@@ -48,12 +57,10 @@ pub struct VirtualCamOutput {
     file_mapping: HANDLE,
     #[cfg(windows)]
     mapped_ptr: *mut u8,
-    max_bytes: usize,
     pub active: bool,
     pub frames_sent: u64,
 }
 
-// Safety: VirtualCamOutput is owned and driven from a single UI/output owner or guarded by Mutex
 unsafe impl Send for VirtualCamOutput {}
 
 #[cfg(windows)]
@@ -62,27 +69,27 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 impl VirtualCamOutput {
-    /// Initializes the UnityCapture shared-memory channel (device index 0 = "Unity Video Capture").
-    pub fn start(max_width: u32, max_height: u32) -> Result<Self> {
+    /// Opens or creates the shared memory channel for CapNum 0 ("OpenCamo Studio").
+    /// Can be started BEFORE or AFTER OBS / Discord / Zoom opens the webcam!
+    pub fn start() -> Result<Self> {
         #[cfg(not(windows))]
         {
-            let _ = (max_width, max_height);
             bail!("La Cámara Virtual solo está soportada en Windows.");
         }
 
         #[cfg(windows)]
         unsafe {
-            let max_bytes = (max_width as usize) * (max_height as usize) * 4;
-            let total_size = std::mem::size_of::<SharedMemHeader>() + max_bytes;
+            let total_size = std::mem::size_of::<SharedMemHeader>() + MAX_SHARED_IMAGE_SIZE;
 
-            let mutex_name = to_wide("UnityCapture_Mutex");
-            let want_name = to_wide("UnityCapture_WantFrame");
-            let sent_name = to_wide("UnityCapture_SentFrame");
-            let mem_name = to_wide("UnityCapture_SharedMemData");
+            // Exact CapNum=0 kernel object names from UnityCapture/Source/shared.inl!
+            let mutex_name = to_wide("UnityCapture_Mutx");
+            let want_name = to_wide("UnityCapture_Want");
+            let sent_name = to_wide("UnityCapture_Sent");
+            let mem_name = to_wide("UnityCapture_Data");
 
             let mutex = CreateMutexW(ptr::null(), 0, mutex_name.as_ptr());
             if mutex.is_null() {
-                bail!("No se pudo crear UnityCapture_Mutex");
+                bail!("No se pudo abrir UnityCapture_Mutx");
             }
             let want_event = CreateEventW(ptr::null(), 0, 0, want_name.as_ptr());
             let sent_event = CreateEventW(ptr::null(), 0, 0, sent_name.as_ptr());
@@ -103,10 +110,10 @@ impl VirtualCamOutput {
                 if !sent_event.is_null() {
                     CloseHandle(sent_event);
                 }
-                bail!("No se pudo crear el bloque de memoria compartida UnityCapture_SharedMemData");
+                bail!("No se pudo crear el canal de memoria UnityCapture_Data");
             }
 
-            let view = MapViewOfFile(file_mapping, FILE_MAP_WRITE, 0, 0, total_size);
+            let view = MapViewOfFile(file_mapping, FILE_MAP_WRITE, 0, 0, 0);
             if view.Value.is_null() {
                 CloseHandle(file_mapping);
                 CloseHandle(mutex);
@@ -116,7 +123,17 @@ impl VirtualCamOutput {
                 if !sent_event.is_null() {
                     CloseHandle(sent_event);
                 }
-                bail!("No se pudo mapear la memoria compartida de la Cámara Virtual");
+                bail!("No se pudo mapear la memoria de la Cámara Virtual");
+            }
+
+            let mapped_ptr = view.Value as *mut u8;
+            // Initialize maxSize if we created the mapping first
+            if WaitForSingleObject(mutex, 50) == WAIT_OBJECT_0 {
+                let header = mapped_ptr as *mut SharedMemHeader;
+                if (*header).max_size == 0 {
+                    (*header).max_size = MAX_SHARED_IMAGE_SIZE as u32;
+                }
+                ReleaseMutex(mutex);
             }
 
             Ok(Self {
@@ -124,15 +141,14 @@ impl VirtualCamOutput {
                 want_event,
                 sent_event,
                 file_mapping,
-                mapped_ptr: view.Value as *mut u8,
-                max_bytes,
+                mapped_ptr,
                 active: true,
                 frames_sent: 0,
             })
         }
     }
 
-    /// Sends an RGBA8 frame to the Windows Virtual Camera if a receiver is ready.
+    /// Pushes an RGBA8 frame to the "OpenCamo Studio" Windows webcam.
     pub fn push_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {
         #[cfg(windows)]
         unsafe {
@@ -140,31 +156,30 @@ impl VirtualCamOutput {
                 return;
             }
             let frame_len = (width as usize) * (height as usize) * 4;
-            if frame_len == 0 || frame_len > self.max_bytes || rgba.len() < frame_len {
+            if frame_len == 0 || frame_len > MAX_SHARED_IMAGE_SIZE || rgba.len() < frame_len {
                 return;
             }
 
-            // Non-blocking check: only copy if a consumer (Discord/Zoom/OBS) wants a frame
-            // or if the mutex can be acquired immediately without stalling UI.
-            if WaitForSingleObject(self.mutex, 2) != WAIT_OBJECT_0 {
+            if WaitForSingleObject(self.mutex, 5) != WAIT_OBJECT_0 {
                 return;
             }
 
             let header = self.mapped_ptr as *mut SharedMemHeader;
-            (*header).max_size = self.max_bytes as u32;
+            (*header).max_size = MAX_SHARED_IMAGE_SIZE as u32;
             (*header).width = width as i32;
             (*header).height = height as i32;
-            (*header).stride = (width * 4) as i32;
-            (*header).format = 0; // RGBA UINT8
-            (*header).resizemode = 1; // Linear resize if consumer asks for different resolution
+            (*header).stride = width as i32; // Stride in PIXELS!
+            (*header).format = 0; // FORMAT_UINT8 (RGBA8)
+            (*header).resizemode = 1; // RESIZEMODE_LINEAR (scales cleanly if Discord/Zoom asks for 720p/1080p!)
             (*header).mirrormode = 0;
-            (*header).timeout = 1000;
+            (*header).timeout = 2000;
 
             let data_ptr = self.mapped_ptr.add(std::mem::size_of::<SharedMemHeader>());
-            // UnityCapture expects bottom-up rows (OpenGL/Unity convention), so flip rows vertically
+            // Flip vertically because DirectShow DIBs are bottom-up
             let row_bytes = (width as usize) * 4;
-            for y in 0..(height as usize) {
-                let src_row = (height as usize - 1 - y) * row_bytes;
+            let h = height as usize;
+            for y in 0..h {
+                let src_row = (h - 1 - y) * row_bytes;
                 let dst_row = y * row_bytes;
                 ptr::copy_nonoverlapping(
                     rgba.as_ptr().add(src_row),
@@ -206,4 +221,101 @@ impl Drop for VirtualCamOutput {
             }
         }
     }
+}
+
+/// Locates `driver/UnityCaptureFilter64.dll` next to the executable or workspace.
+pub fn find_driver_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("driver"));
+            // When running from target/release/, also check ../../driver
+            if let Some(grand) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(grand.join("driver"));
+            }
+        }
+    }
+    candidates.push(PathBuf::from("driver"));
+    candidates.push(PathBuf::from("desktop/driver"));
+
+    candidates
+        .into_iter()
+        .find(|d| d.join("UnityCaptureFilter64.dll").exists())
+}
+
+/// Checks Windows Registry to see if the UnityCapture DirectShow filter CLSID is already installed.
+pub fn is_virtual_cam_driver_installed() -> bool {
+    #[cfg(not(windows))]
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // UnityCapture CLSID_UnityVideoCapture = {5C2CD55C-92AD-4999-8666-912BD3E70001} (or check reg query)
+        use std::os::windows::process::CommandExt;
+        let out = Command::new("reg")
+            .args([
+                "query",
+                "HKCR\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance",
+                "/s",
+            ])
+            .creation_flags(0x0800_0000)
+            .output();
+        if let Ok(o) = out {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            return txt.contains("OpenCamo") || txt.contains("Unity Video Capture");
+        }
+        false
+    }
+}
+
+/// Registers `UnityCaptureFilter64.dll` + `UnityCaptureFilter32.dll` via Windows UAC (`RunAs`)
+/// with the custom webcam name `"OpenCamo Studio"`, so it appears as `"OpenCamo Studio"` in
+/// OBS Studio, Discord, Zoom, Meet, Chrome, and Teams!
+pub fn install_opencamo_webcam_driver() -> Result<()> {
+    let dir = find_driver_dir().context(
+        "No se encontró la carpeta `driver/UnityCaptureFilter64.dll` junto a OpenCamo Studio",
+    )?;
+    let dll64 = dir.join("UnityCaptureFilter64.dll");
+    let dll32 = dir.join("UnityCaptureFilter32.dll");
+
+    run_regsvr_elevated(&dll64, &dll32, false)
+}
+
+pub fn uninstall_opencamo_webcam_driver() -> Result<()> {
+    let dir = find_driver_dir().context("No se encontró la carpeta `driver/`")?;
+    let dll64 = dir.join("UnityCaptureFilter64.dll");
+    let dll32 = dir.join("UnityCaptureFilter32.dll");
+
+    run_regsvr_elevated(&dll64, &dll32, true)
+}
+
+fn run_regsvr_elevated(dll64: &Path, dll32: &Path, uninstall: bool) -> Result<()> {
+    let d64 = dll64.to_string_lossy();
+    let d32 = dll32.to_string_lossy();
+
+    let cmd_args = if uninstall {
+        format!(
+            "/c regsvr32 /s /u \"{d64}\" & regsvr32 /s /u \"{d32}\""
+        )
+    } else {
+        format!(
+            "/c regsvr32 /s \"{d64}\" \"/i:UnityCaptureName=OpenCamo Studio\" & regsvr32 /s \"{d32}\" \"/i:UnityCaptureName=OpenCamo Studio\""
+        )
+    };
+
+    let ps_script = format!(
+        "Start-Process -FilePath 'cmd.exe' -ArgumentList '{}' -Verb RunAs -Wait",
+        cmd_args.replace('\'', "''")
+    );
+
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+        .status()
+        .context("No se pudo solicitar permisos de Administrador (UAC)")?;
+
+    if !status.success() {
+        bail!("La instalación del driver fue cancelada o falló");
+    }
+    Ok(())
 }
