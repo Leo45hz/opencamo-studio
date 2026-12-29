@@ -319,7 +319,7 @@ struct ContentView: View {
                                 Text("Cable USB")
                                     .font(.system(size: 10, weight: .bold))
                                     .foregroundColor(.white.opacity(0.65))
-                                Text("Listo · Puerto 49152")
+                                Text(server.listenStatus)
                                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                     .foregroundColor(.white)
                             }

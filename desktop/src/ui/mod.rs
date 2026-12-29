@@ -131,7 +131,7 @@ impl OpenCamoApp {
             usb_monitor: UsbMonitor::start(),
             wifi_discovery: WifiDiscovery::start(),
             connect_tab: ConnectTab::Usb,
-            manual_ip: format!("192.168.1.50:{DEFAULT_TCP_PORT}"),
+            manual_ip: format!("172.20.10.1:{DEFAULT_TCP_PORT}"),
             client: None,
             telemetry: Arc::new(RwLock::new(DeviceTelemetry::default())),
             link_stats: Arc::new(RwLock::new(LinkStats::default())),
@@ -667,7 +667,7 @@ impl eframe::App for OpenCamoApp {
                                         .collect();
                                     if wifi_devs.is_empty() {
                                         ui.label(text_caption(
-                                            "Buscando iPhones en tu red local (UDP 49153)…",
+                                            "Buscando iPhones en tu red local (UDP 9877)…",
                                         ));
                                     } else {
                                         for wd in &wifi_devs {

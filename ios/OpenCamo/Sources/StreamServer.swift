@@ -7,6 +7,7 @@ final class StreamServer: ObservableObject {
     @Published var connectionBadge = "LISTO"
     @Published var clientEndpointDescription = "Esperando PC (USB o Wi-Fi)"
     @Published var localIpAddress: String = "Sin Wi-Fi"
+    @Published var listenStatus: String = "Iniciando…"
     @Published var txMbps: Double = 0.0
 
     private let acceptQueue = DispatchQueue(label: "io.opencamo.tcp.accept", qos: .userInteractive)
@@ -72,7 +73,6 @@ final class StreamServer: ObservableObject {
             var yes: Int32 = 1
             var no: Int32 = 0
             Darwin.setsockopt(fd6, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-            Darwin.setsockopt(fd6, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
             Darwin.setsockopt(fd6, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
             Darwin.setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &no, socklen_t(MemoryLayout<Int32>.size))
 
@@ -100,7 +100,6 @@ final class StreamServer: ObservableObject {
             guard fd4 >= 0 else { return }
             var yes: Int32 = 1
             Darwin.setsockopt(fd4, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-            Darwin.setsockopt(fd4, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
             Darwin.setsockopt(fd4, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
 
             var addr4 = sockaddr_in()
@@ -115,10 +114,18 @@ final class StreamServer: ObservableObject {
                 }
             }
             guard bindRes == 0 && Darwin.listen(fd4, 4) == 0 else {
+                let err = errno
                 Darwin.close(fd4)
+                DispatchQueue.main.async {
+                    self.listenStatus = "Error puerto \(OpenCamoProtocol.defaultTcpPort) (\(err))"
+                }
                 return
             }
             listenFd = fd4
+        }
+
+        DispatchQueue.main.async {
+            self.listenStatus = "Activo · Puerto \(OpenCamoProtocol.defaultTcpPort)"
         }
 
         fdLock.lock()
