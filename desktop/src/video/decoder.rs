@@ -49,7 +49,7 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     pub fn start(
-        codec: VideoCodec,
+        initial_codec: VideoCodec,
         width: u32,
         height: u32,
         hwaccel: HwAccelMode,
@@ -61,78 +61,127 @@ impl VideoDecoder {
         let decoded_count = Arc::new(AtomicU64::new(0));
         let active_backend = Arc::new(RwLock::new(hwaccel.label().to_string()));
 
-        let mut child = spawn_ffmpeg_decoder(codec, width, height, hwaccel)?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("taking ffmpeg decoder stdin")?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("taking ffmpeg decoder stdout")?;
+        // Verify ffmpeg is launchable immediately
+        if probe_ffmpeg().is_none() {
+            anyhow::bail!("FFmpeg no encontrado en el PATH");
+        }
 
-        let stop_w = Arc::clone(&stop);
-        let stop_r = Arc::clone(&stop);
-        let latest_r = Arc::clone(&latest_frame);
-        let count_r = Arc::clone(&decoded_count);
+        let stop_bg = Arc::clone(&stop);
+        let latest_bg = Arc::clone(&latest_frame);
+        let count_bg = Arc::clone(&decoded_count);
 
-        // Writer thread: feeds incoming Annex-B NAL units into FFmpeg stdin
         std::thread::Builder::new()
-            .name("opencamo-dec-in".to_string())
+            .name("opencamo-dec-supervisor".to_string())
             .spawn(move || {
-                while !stop_w.load(Ordering::Relaxed) {
-                    match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                        Ok(pkt) => {
-                            if let Some(ref ptx) = passthrough_tx {
-                                let _ = ptx.try_send(pkt.clone());
-                            }
-                            if stdin.write_all(&pkt.annex_b).is_err() {
-                                break;
-                            }
-                            let _ = stdin.flush();
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                let mut current_codec = initial_codec;
+                let mut child_opt: Option<(Child, std::process::ChildStdin, Arc<AtomicBool>)> = None;
+                let mut waiting_for_keyframe = true;
+
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let pkt = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(p) => p,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    };
+
+                    if let Some(ref ptx) = passthrough_tx {
+                        let _ = ptx.try_send(pkt.clone());
+                    }
+
+                    // Auto-switch decoder if iPhone sends a different codec (e.g. H264 vs HEVC)
+                    if child_opt.is_some() && pkt.codec != current_codec {
+                        if let Some((mut old_child, old_stdin, old_stop)) = child_opt.take() {
+                            old_stop.store(true, Ordering::Relaxed);
+                            drop(old_stdin);
+                            let _ = old_child.kill();
+                            let _ = old_child.wait();
+                        }
+                        current_codec = pkt.codec;
+                        waiting_for_keyframe = true;
+                    }
+
+                    // Never feed partial non-keyframes into a fresh FFmpeg pipe!
+                    if waiting_for_keyframe {
+                        if !pkt.is_keyframe {
+                            continue;
+                        }
+                        current_codec = pkt.codec;
+                        match spawn_ffmpeg_decoder(current_codec, width, height, hwaccel) {
+                            Ok(mut child) => {
+                                let Some(stdin) = child.stdin.take() else {
+                                    let _ = child.kill();
+                                    continue;
+                                };
+                                let Some(mut stdout) = child.stdout.take() else {
+                                    let _ = child.kill();
+                                    continue;
+                                };
+                                let reader_stop = Arc::new(AtomicBool::new(false));
+                                let r_stop = Arc::clone(&reader_stop);
+                                let r_latest = Arc::clone(&latest_bg);
+                                let r_count = Arc::clone(&count_bg);
+                                let frame_bytes = (width as usize) * (height as usize) * 4;
+
+                                std::thread::Builder::new()
+                                    .name("opencamo-dec-out".to_string())
+                                    .spawn(move || {
+                                        let mut buf = vec![0u8; frame_bytes];
+                                        while !r_stop.load(Ordering::Relaxed) {
+                                            if stdout.read_exact(&mut buf).is_err() {
+                                                break;
+                                            }
+                                            let seq = r_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                            let mut slot = r_latest.write();
+                                            match slot.as_mut() {
+                                                Some(existing)
+                                                    if existing.width == width
+                                                        && existing.height == height
+                                                        && existing.rgba.len() == frame_bytes =>
+                                                {
+                                                    existing.rgba.copy_from_slice(&buf);
+                                                    existing.seq = seq;
+                                                }
+                                                _ => {
+                                                    *slot = Some(DecodedFrame {
+                                                        width,
+                                                        height,
+                                                        seq,
+                                                        rgba: buf.clone(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    })
+                                    .ok();
+
+                                child_opt = Some((child, stdin, reader_stop));
+                                waiting_for_keyframe = false;
+                            }
+                            Err(e) => {
+                                tracing::error!("Failed spawning ffmpeg decoder: {e}");
+                                continue;
+                            }
+                        }
+                    }
+
+                    if let Some((_, ref mut stdin, _)) = child_opt {
+                        if stdin.write_all(&pkt.annex_b).is_err() || stdin.flush().is_err() {
+                            if let Some((mut old_child, old_stdin, old_stop)) = child_opt.take() {
+                                old_stop.store(true, Ordering::Relaxed);
+                                drop(old_stdin);
+                                let _ = old_child.kill();
+                                let _ = old_child.wait();
+                            }
+                            waiting_for_keyframe = true;
+                        }
                     }
                 }
-                drop(stdin);
-                let _ = child.kill();
-                let _ = child.wait();
-            })
-            .ok();
 
-        // Reader thread: reads decoded RGBA8 frames from FFmpeg stdout
-        let frame_bytes = (width as usize) * (height as usize) * 4;
-        std::thread::Builder::new()
-            .name("opencamo-dec-out".to_string())
-            .spawn(move || {
-                let mut buf = vec![0u8; frame_bytes];
-                let mut seq = 0u64;
-                while !stop_r.load(Ordering::Relaxed) {
-                    if stdout.read_exact(&mut buf).is_err() {
-                        break;
-                    }
-                    seq += 1;
-                    count_r.store(seq, Ordering::Relaxed);
-                    let mut slot = latest_r.write();
-                    match slot.as_mut() {
-                        Some(existing)
-                            if existing.width == width
-                                && existing.height == height
-                                && existing.rgba.len() == frame_bytes =>
-                        {
-                            existing.rgba.copy_from_slice(&buf);
-                            existing.seq = seq;
-                        }
-                        _ => {
-                            *slot = Some(DecodedFrame {
-                                width,
-                                height,
-                                seq,
-                                rgba: buf.clone(),
-                            });
-                        }
-                    }
+                if let Some((mut old_child, old_stdin, old_stop)) = child_opt.take() {
+                    old_stop.store(true, Ordering::Relaxed);
+                    drop(old_stdin);
+                    let _ = old_child.kill();
+                    let _ = old_child.wait();
                 }
             })
             .ok();
@@ -166,11 +215,11 @@ fn spawn_ffmpeg_decoder(
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     cmd.args([
         "-fflags",
-        "nobuffer",
+        "nobuffer+discardcorrupt",
         "-flags",
         "low_delay",
         "-probesize",
-        "32768",
+        "500000",
         "-analyzeduration",
         "0",
     ]);

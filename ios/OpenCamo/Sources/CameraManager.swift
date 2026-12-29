@@ -21,9 +21,10 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     @Published var fps: Int = 60
     @Published var actualFps: Float = 0.0
     @Published var bitrateMbps: Int = 30
-    @Published var codec: VideoCodecType = .hevc
+    @Published var codec: VideoCodecType = .h264
     @Published var hdr10Bit: Bool = false
     @Published var dimScreen: Bool = false
+    @Published var torchOn: Bool = false
     @Published var availableLenses: [LensInfo] = []
 
     // Active settings mirror (owned exclusively by sessionQueue)
@@ -32,7 +33,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private var targetHeight: Int = 1080
     private var targetFps: Int = 60
     private var targetBitrateMbps: Int = 30
-    private var targetCodec: VideoCodecType = .hevc
+    private var targetCodec: VideoCodecType = .h264
     private var targetHdr10Bit: Bool = false
     private var currentZoom: Float = 1.0
     private var focusMode: String = "auto"
@@ -187,6 +188,41 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
 
     func switchLensLocal(_ lensId: String) {
         applyControlCommand(CameraControlCommand(lens_id: lensId))
+    }
+
+    func toggleTorchLocal() {
+        let nextLevel: Float = torchOn ? 0.0 : 0.7
+        torchOn = !torchOn
+        applyControlCommand(CameraControlCommand(torch_level: nextLevel))
+    }
+
+    func flipFrontBackLocal() {
+        let next = (activeLensId == "front") ? "wide" : "front"
+        applyControlCommand(CameraControlCommand(lens_id: next))
+    }
+
+    func tapToFocus(normalizedPoint: CGPoint) {
+        sessionQueue.async { [weak self] in
+            guard let device = self?.activeInput?.device else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = normalizedPoint
+                    if device.isFocusModeSupported(.autoFocus) {
+                        device.focusMode = .autoFocus
+                    }
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = normalizedPoint
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                }
+                device.unlockForConfiguration()
+            } catch {
+                print("[OpenCamo] tapToFocus error: \(error)")
+            }
+        }
     }
 
     func applyControlCommand(_ cmd: CameraControlCommand) {

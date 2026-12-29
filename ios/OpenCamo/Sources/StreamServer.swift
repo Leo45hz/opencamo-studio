@@ -4,8 +4,10 @@ import UIKit
 
 final class StreamServer: ObservableObject {
     @Published var clientConnected = false
-    @Published var clientEndpointDescription = "Esperando PC (USB o Wi-Fi)…"
-    @Published var localIpAddress: String = "0.0.0.0"
+    @Published var connectionBadge = "LISTO"
+    @Published var clientEndpointDescription = "Esperando PC (USB o Wi-Fi)"
+    @Published var localIpAddress: String = "Sin Wi-Fi"
+    @Published var txMbps: Double = 0.0
 
     private let acceptQueue = DispatchQueue(label: "io.opencamo.tcp.accept", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "io.opencamo.tcp.send", qos: .userInteractive)
@@ -17,6 +19,10 @@ final class StreamServer: ObservableObject {
     private let fdLock = NSLock()
     private var isRunning = false
     private var pendingVideoFrames = 0
+
+    // Live TX bitrate meter
+    private var txBytesWindow = 0
+    private var txWindowStart = CFAbsoluteTimeGetCurrent()
 
     private var beaconTimer: DispatchSourceTimer?
     private var telemetryTimer: DispatchSourceTimer?
@@ -32,7 +38,7 @@ final class StreamServer: ObservableObject {
             self?.enqueueVideoPacket(codec: codec, isKeyframe: isKeyframe, ptsMicros: ptsMicros, annexB: annexB)
         }
 
-        startPosixTcpServer()
+        startDualStackTcpServer()
         startDiscoveryBeacon()
         startTelemetryLoop()
     }
@@ -56,55 +62,79 @@ final class StreamServer: ObservableObject {
         }
     }
 
-    private func startPosixTcpServer() {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard fd >= 0 else {
-            print("[OpenCamo] socket() failed: \(errno)")
-            return
-        }
+    /// Creates a dual-stack IPv6+IPv4 TCP listening socket (accepts BOTH ::1 and 127.0.0.1 for usbmuxd + Wi-Fi).
+    private func startDualStackTcpServer() {
+        var listenFd: Int32 = -1
 
-        var yes: Int32 = 1
-        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
-        Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        // Prefer dual-stack AF_INET6 with IPV6_V6ONLY = 0
+        let fd6 = Darwin.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+        if fd6 >= 0 {
+            var yes: Int32 = 1
+            var no: Int32 = 0
+            Darwin.setsockopt(fd6, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            Darwin.setsockopt(fd6, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+            Darwin.setsockopt(fd6, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            Darwin.setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &no, socklen_t(MemoryLayout<Int32>.size))
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = OpenCamoProtocol.defaultTcpPort.bigEndian
-        addr.sin_addr.s_addr = in_addr_t(0) // INADDR_ANY (accepts USB usbmuxd 127.0.0.1 + Wi-Fi)
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = OpenCamoProtocol.defaultTcpPort.bigEndian
+            addr6.sin6_addr = in6addr_any
 
-        let bindRes = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            let bindRes = withUnsafePointer(to: &addr6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.bind(fd6, sockPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            if bindRes == 0 && Darwin.listen(fd6, 4) == 0 {
+                listenFd = fd6
+            } else {
+                Darwin.close(fd6)
             }
         }
-        guard bindRes == 0 else {
-            print("[OpenCamo] bind() failed: \(errno)")
-            Darwin.close(fd)
-            return
-        }
 
-        guard Darwin.listen(fd, 4) == 0 else {
-            print("[OpenCamo] listen() failed: \(errno)")
-            Darwin.close(fd)
-            return
+        // Fallback to IPv4-only if dual-stack failed
+        if listenFd < 0 {
+            let fd4 = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            guard fd4 >= 0 else { return }
+            var yes: Int32 = 1
+            Darwin.setsockopt(fd4, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            Darwin.setsockopt(fd4, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+            Darwin.setsockopt(fd4, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr4 = sockaddr_in()
+            addr4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr4.sin_family = sa_family_t(AF_INET)
+            addr4.sin_port = OpenCamoProtocol.defaultTcpPort.bigEndian
+            addr4.sin_addr.s_addr = in_addr_t(0)
+
+            let bindRes = withUnsafePointer(to: &addr4) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.bind(fd4, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRes == 0 && Darwin.listen(fd4, 4) == 0 else {
+                Darwin.close(fd4)
+                return
+            }
+            listenFd = fd4
         }
 
         fdLock.lock()
-        serverFd = fd
+        serverFd = listenFd
         fdLock.unlock()
 
         acceptQueue.async { [weak self] in
-            self?.acceptLoop(listenFd: fd)
+            self?.acceptLoop(listenFd: listenFd)
         }
     }
 
     private func acceptLoop(listenFd: Int32) {
         while isRunning {
-            var clientAddr = sockaddr_in()
-            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+            var storage = sockaddr_storage()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let clientFd = withUnsafeMutablePointer(to: &storage) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                     Darwin.accept(listenFd, sockPtr, &clientLen)
                 }
@@ -123,18 +153,21 @@ final class StreamServer: ObservableObject {
             var sndBuf: Int32 = 4 * 1024 * 1024
             Darwin.setsockopt(clientFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
 
-            // Close previous client if any, then install new clientFd
             closeActiveClient(expectedFd: nil)
             fdLock.lock()
             activeFd = clientFd
             pendingVideoFrames = 0
             fdLock.unlock()
 
-            let peerIp = ipString(from: clientAddr.sin_addr)
-            let label = (peerIp == "127.0.0.1") ? "USB (usbmuxd)" : "Wi-Fi (\(peerIp))"
+            let peerIp = peerIpString(from: &storage)
+            let isUsb = (peerIp == "127.0.0.1" || peerIp == "::1" || peerIp == "::ffff:127.0.0.1")
+            let badge = isUsb ? "USB EN VIVO" : "WI-FI EN VIVO"
+            let desc = isUsb ? "Conectado por Cable USB" : "Conectado por Wi-Fi (\(peerIp))"
+
             DispatchQueue.main.async {
                 self.clientConnected = true
-                self.clientEndpointDescription = "Conectado · \(label)"
+                self.connectionBadge = badge
+                self.clientEndpointDescription = desc
             }
 
             cameraManager?.encoder.requestKeyframe()
@@ -209,7 +242,6 @@ final class StreamServer: ObservableObject {
             fdLock.unlock()
             return
         }
-        // Drop non-keyframes if send queue already has frames queued so latency stays minimal
         if pendingVideoFrames >= 2 && !isKeyframe {
             fdLock.unlock()
             return
@@ -234,6 +266,19 @@ final class StreamServer: ObservableObject {
             guard self.currentActiveFd() == fd else { return }
             if !sendAll(fd: fd, data: packet) {
                 self.closeActiveClient(expectedFd: fd)
+                return
+            }
+
+            self.txBytesWindow += packet.count
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = now - self.txWindowStart
+            if elapsed >= 1.0 {
+                let mbps = (Double(self.txBytesWindow) * 8.0) / (elapsed * 1_000_000.0)
+                self.txBytesWindow = 0
+                self.txWindowStart = now
+                DispatchQueue.main.async {
+                    self.txMbps = mbps
+                }
             }
         }
     }
@@ -312,7 +357,9 @@ final class StreamServer: ObservableObject {
 
         DispatchQueue.main.async {
             self.clientConnected = false
-            self.clientEndpointDescription = "Esperando PC (USB o Wi-Fi)…"
+            self.connectionBadge = "LISTO"
+            self.clientEndpointDescription = "Esperando PC (USB o Wi-Fi)"
+            self.txMbps = 0.0
         }
     }
 }
@@ -327,7 +374,7 @@ private func recvExact(fd: Int32, buffer: inout [UInt8], count: Int) -> Bool {
         if n > 0 {
             received += n
         } else if n == 0 {
-            return false // EOF
+            return false
         } else {
             if errno == EINTR { continue }
             return false
@@ -355,13 +402,15 @@ private func sendAll(fd: Int32, data: Data) -> Bool {
     return true
 }
 
-private func ipString(from addr: in_addr) -> String {
-    var a = addr
-    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-    guard inet_ntop(AF_INET, &a, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
-        return "0.0.0.0"
+private func peerIpString(from storage: inout sockaddr_storage) -> String {
+    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+    let len = socklen_t(storage.ss_len)
+    let ok = withUnsafePointer(to: &storage) { ptr -> Int32 in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            getnameinfo(sa, len, &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST)
+        }
     }
-    return String(cString: buf)
+    return ok == 0 ? String(cString: hostBuf) : "0.0.0.0"
 }
 
 private func broadcastUdp(data: Data, port: UInt16) {

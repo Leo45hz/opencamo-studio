@@ -149,7 +149,7 @@ impl OpenCamoApp {
             selected_lens: "wide".to_string(),
             res_preset: ResolutionPreset::Fhd1080,
             target_fps: 60,
-            target_codec: VideoCodec::Hevc,
+            target_codec: VideoCodec::H264,
             target_bitrate_mbps: 30.0,
             hdr_10bit: false,
             iphone_zoom: 1.0,
