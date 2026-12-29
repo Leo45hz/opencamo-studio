@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import Network
 import UIKit
 
 final class StreamServer: ObservableObject {
@@ -8,10 +7,17 @@ final class StreamServer: ObservableObject {
     @Published var clientEndpointDescription = "Esperando PC (USB o Wi-Fi)…"
     @Published var localIpAddress: String = "0.0.0.0"
 
-    private let queue = DispatchQueue(label: "io.opencamo.network", qos: .userInteractive)
-    private var listener: NWListener?
-    private var activeConnection: NWConnection?
-    private var isSendingVideo = false
+    private let acceptQueue = DispatchQueue(label: "io.opencamo.tcp.accept", qos: .userInteractive)
+    private let sendQueue = DispatchQueue(label: "io.opencamo.tcp.send", qos: .userInteractive)
+    private let readQueue = DispatchQueue(label: "io.opencamo.tcp.read", qos: .userInteractive)
+    private let timerQueue = DispatchQueue(label: "io.opencamo.timers", qos: .utility)
+
+    private var serverFd: Int32 = -1
+    private var activeFd: Int32 = -1
+    private let fdLock = NSLock()
+    private var isRunning = false
+    private var pendingVideoFrames = 0
+
     private var beaconTimer: DispatchSourceTimer?
     private var telemetryTimer: DispatchSourceTimer?
 
@@ -20,126 +26,163 @@ final class StreamServer: ObservableObject {
     func start(cameraManager: CameraManager) {
         self.cameraManager = cameraManager
         self.localIpAddress = getLocalWiFiIPAddress() ?? "Sin Wi-Fi"
+        self.isRunning = true
 
         cameraManager.encoder.onEncodedPacket = { [weak self] codec, isKeyframe, ptsMicros, annexB in
-            self?.sendVideoPacket(codec: codec, isKeyframe: isKeyframe, ptsMicros: ptsMicros, annexB: annexB)
+            self?.enqueueVideoPacket(codec: codec, isKeyframe: isKeyframe, ptsMicros: ptsMicros, annexB: annexB)
         }
 
-        startTcpListener()
+        startPosixTcpServer()
         startDiscoveryBeacon()
         startTelemetryLoop()
     }
 
     func stop() {
+        isRunning = false
         beaconTimer?.cancel()
         telemetryTimer?.cancel()
-        activeConnection?.cancel()
-        listener?.cancel()
-        activeConnection = nil
-        listener = nil
+        beaconTimer = nil
+        telemetryTimer = nil
+
+        closeActiveClient(expectedFd: nil)
+
+        fdLock.lock()
+        let sfd = serverFd
+        serverFd = -1
+        fdLock.unlock()
+        if sfd >= 0 {
+            Darwin.shutdown(sfd, SHUT_RDWR)
+            Darwin.close(sfd)
+        }
     }
 
-    private func startTcpListener() {
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        if let tcpOpts = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-            tcpOpts.noDelay = true
-        }
-
-        guard let port = NWEndpoint.Port(rawValue: OpenCamoProtocol.defaultTcpPort),
-              let listener = try? NWListener(using: params, on: port) else {
-            print("[OpenCamo] Failed to create NWListener")
+    private func startPosixTcpServer() {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else {
+            print("[OpenCamo] socket() failed: \(errno)")
             return
         }
 
-        listener.newConnectionHandler = { [weak self] conn in
-            self?.handleNewConnection(conn)
+        var yes: Int32 = 1
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = OpenCamoProtocol.defaultTcpPort.bigEndian
+        addr.sin_addr.s_addr = in_addr_t(0) // INADDR_ANY (accepts USB usbmuxd 127.0.0.1 + Wi-Fi)
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
         }
-        listener.start(queue: queue)
-        self.listener = listener
+        guard bindRes == 0 else {
+            print("[OpenCamo] bind() failed: \(errno)")
+            Darwin.close(fd)
+            return
+        }
+
+        guard Darwin.listen(fd, 4) == 0 else {
+            print("[OpenCamo] listen() failed: \(errno)")
+            Darwin.close(fd)
+            return
+        }
+
+        fdLock.lock()
+        serverFd = fd
+        fdLock.unlock()
+
+        acceptQueue.async { [weak self] in
+            self?.acceptLoop(listenFd: fd)
+        }
     }
 
-    private func handleNewConnection(_ conn: NWConnection) {
-        activeConnection?.cancel()
-        activeConnection = conn
-        isSendingVideo = false
+    private func acceptLoop(listenFd: Int32) {
+        while isRunning {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(listenFd, sockPtr, &clientLen)
+                }
+            }
 
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
-            switch state {
-            case .ready:
-                let desc = "\(conn.endpoint)"
-                DispatchQueue.main.async {
-                    self.clientConnected = true
-                    self.clientEndpointDescription = "Conectado · \(desc)"
-                }
-                self.cameraManager?.encoder.requestKeyframe()
-                self.sendTelemetryNow()
-                self.receiveNextHeader(on: conn)
-            case .failed, .cancelled:
-                if self.activeConnection === conn {
-                    self.activeConnection = nil
-                    DispatchQueue.main.async {
-                        self.clientConnected = false
-                        self.clientEndpointDescription = "Esperando PC (USB o Wi-Fi)…"
-                    }
-                }
-            default:
+            if clientFd < 0 {
+                if !isRunning { break }
+                if errno == EINTR { continue }
+                usleep(50_000)
+                continue
+            }
+
+            var yes: Int32 = 1
+            Darwin.setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+            Darwin.setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var sndBuf: Int32 = 4 * 1024 * 1024
+            Darwin.setsockopt(clientFd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+
+            // Close previous client if any, then install new clientFd
+            closeActiveClient(expectedFd: nil)
+            fdLock.lock()
+            activeFd = clientFd
+            pendingVideoFrames = 0
+            fdLock.unlock()
+
+            let peerIp = ipString(from: clientAddr.sin_addr)
+            let label = (peerIp == "127.0.0.1") ? "USB (usbmuxd)" : "Wi-Fi (\(peerIp))"
+            DispatchQueue.main.async {
+                self.clientConnected = true
+                self.clientEndpointDescription = "Conectado · \(label)"
+            }
+
+            cameraManager?.encoder.requestKeyframe()
+            sendTelemetryNow()
+
+            readQueue.async { [weak self] in
+                self?.clientReadLoop(fd: clientFd)
+            }
+        }
+    }
+
+    private func clientReadLoop(fd: Int32) {
+        var header = [UInt8](repeating: 0, count: 12)
+        while isRunning {
+            guard recvExact(fd: fd, buffer: &header, count: 12) else {
                 break
             }
+
+            guard header[0] == OpenCamoProtocol.magic[0],
+                  header[1] == OpenCamoProtocol.magic[1],
+                  header[2] == OpenCamoProtocol.magic[2],
+                  header[3] == OpenCamoProtocol.magic[3] else {
+                break
+            }
+
+            let msgType = header[4]
+            let payloadLen = Int(
+                UInt32(header[8]) << 24 |
+                UInt32(header[9]) << 16 |
+                UInt32(header[10]) << 8 |
+                UInt32(header[11])
+            )
+
+            if payloadLen == 0 { continue }
+            if payloadLen > 4 * 1024 * 1024 { break }
+
+            var payloadBytes = [UInt8](repeating: 0, count: payloadLen)
+            guard recvExact(fd: fd, buffer: &payloadBytes, count: payloadLen) else {
+                break
+            }
+
+            handleIncomingMessage(typeRaw: msgType, payload: Data(payloadBytes), fd: fd)
         }
-        conn.start(queue: queue)
+
+        closeActiveClient(expectedFd: fd)
     }
 
-    private func receiveNextHeader(on conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 12, maximumLength: 12) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
-            if let error = error {
-                print("[OpenCamo] Header read error: \(error)")
-                conn.cancel()
-                return
-            }
-            guard let header = data, header.count == 12 else {
-                if isComplete { conn.cancel() }
-                return
-            }
-
-            let bytes = [UInt8](header)
-            guard bytes[0] == OpenCamoProtocol.magic[0],
-                  bytes[1] == OpenCamoProtocol.magic[1],
-                  bytes[2] == OpenCamoProtocol.magic[2],
-                  bytes[3] == OpenCamoProtocol.magic[3] else {
-                conn.cancel()
-                return
-            }
-
-            let msgType = bytes[4]
-            let payloadLen = Int(UInt32(bytes[8]) << 24 | UInt32(bytes[9]) << 16 | UInt32(bytes[10]) << 8 | UInt32(bytes[11]))
-
-            if payloadLen == 0 {
-                self.receiveNextHeader(on: conn)
-                return
-            }
-            if payloadLen > 4 * 1024 * 1024 {
-                conn.cancel()
-                return
-            }
-
-            conn.receive(minimumIncompleteLength: payloadLen, maximumLength: payloadLen) { [weak self] payloadData, _, _, err in
-                guard let self = self else { return }
-                if err != nil {
-                    conn.cancel()
-                    return
-                }
-                if let payload = payloadData {
-                    self.handleIncomingMessage(typeRaw: msgType, payload: payload, on: conn)
-                }
-                self.receiveNextHeader(on: conn)
-            }
-        }
-    }
-
-    private func handleIncomingMessage(typeRaw: UInt8, payload: Data, on conn: NWConnection) {
+    private func handleIncomingMessage(typeRaw: UInt8, payload: Data, fd: Int32) {
         guard let type = OpenCamoProtocol.MessageType(rawValue: typeRaw) else { return }
         switch type {
         case .control:
@@ -147,39 +190,56 @@ final class StreamServer: ObservableObject {
                 cameraManager?.applyControlCommand(cmd)
             }
         case .pingPong:
-            // Echo back immediately so PC computes live RTT
             let pong = OpenCamoProtocol.encodePacket(type: .pingPong, payload: payload)
-            conn.send(content: pong, completion: .contentProcessed { _ in })
+            sendQueue.async { [weak self] in
+                guard let self = self, self.currentActiveFd() == fd else { return }
+                if !sendAll(fd: fd, data: pong) {
+                    self.closeActiveClient(expectedFd: fd)
+                }
+            }
         default:
             break
         }
     }
 
-    private func sendVideoPacket(codec: VideoCodecType, isKeyframe: Bool, ptsMicros: UInt64, annexB: Data) {
-        queue.async { [weak self] in
-            guard let self = self, let conn = self.activeConnection else { return }
-            // Drop non-keyframes if TCP send buffer is still busy so latency stays ultra-low
-            if self.isSendingVideo && !isKeyframe {
-                return
+    private func enqueueVideoPacket(codec: VideoCodecType, isKeyframe: Bool, ptsMicros: UInt64, annexB: Data) {
+        fdLock.lock()
+        let fd = activeFd
+        if fd < 0 {
+            fdLock.unlock()
+            return
+        }
+        // Drop non-keyframes if send queue already has frames queued so latency stays minimal
+        if pendingVideoFrames >= 2 && !isKeyframe {
+            fdLock.unlock()
+            return
+        }
+        pendingVideoFrames += 1
+        fdLock.unlock()
+
+        let packet = OpenCamoProtocol.encodeVideoPacket(
+            codec: codec,
+            isKeyframe: isKeyframe,
+            ptsMicros: ptsMicros,
+            annexB: annexB
+        )
+
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.fdLock.lock()
+                self.pendingVideoFrames = max(0, self.pendingVideoFrames - 1)
+                self.fdLock.unlock()
             }
-            self.isSendingVideo = true
-            let packet = OpenCamoProtocol.encodeVideoPacket(
-                codec: codec,
-                isKeyframe: isKeyframe,
-                ptsMicros: ptsMicros,
-                annexB: annexB
-            )
-            conn.send(content: packet, completion: .contentProcessed { [weak self] err in
-                self?.isSendingVideo = false
-                if err != nil {
-                    conn.cancel()
-                }
-            })
+            guard self.currentActiveFd() == fd else { return }
+            if !sendAll(fd: fd, data: packet) {
+                self.closeActiveClient(expectedFd: fd)
+            }
         }
     }
 
     private func startTelemetryLoop() {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: timerQueue)
         timer.schedule(deadline: .now() + 1.0, repeating: 1.5)
         timer.setEventHandler { [weak self] in
             self?.sendTelemetryNow()
@@ -189,15 +249,21 @@ final class StreamServer: ObservableObject {
     }
 
     private func sendTelemetryNow() {
-        guard let conn = activeConnection, let cam = cameraManager else { return }
+        let fd = currentActiveFd()
+        guard fd >= 0, let cam = cameraManager else { return }
         let tel = cam.buildTelemetry()
         guard let json = try? JSONEncoder().encode(tel) else { return }
         let pkt = OpenCamoProtocol.encodePacket(type: .telemetry, payload: json)
-        conn.send(content: pkt, completion: .contentProcessed { _ in })
+        sendQueue.async { [weak self] in
+            guard let self = self, self.currentActiveFd() == fd else { return }
+            if !sendAll(fd: fd, data: pkt) {
+                self.closeActiveClient(expectedFd: fd)
+            }
+        }
     }
 
     private func startDiscoveryBeacon() {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: timerQueue)
         timer.schedule(deadline: .now() + 0.5, repeating: 2.0)
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
@@ -218,15 +284,93 @@ final class StreamServer: ObservableObject {
         timer.resume()
         beaconTimer = timer
     }
+
+    private func currentActiveFd() -> Int32 {
+        fdLock.lock()
+        let fd = activeFd
+        fdLock.unlock()
+        return fd
+    }
+
+    private func closeActiveClient(expectedFd: Int32?) {
+        fdLock.lock()
+        let fd = activeFd
+        if fd < 0 {
+            fdLock.unlock()
+            return
+        }
+        if let exp = expectedFd, exp != fd {
+            fdLock.unlock()
+            return
+        }
+        activeFd = -1
+        pendingVideoFrames = 0
+        fdLock.unlock()
+
+        Darwin.shutdown(fd, SHUT_RDWR)
+        Darwin.close(fd)
+
+        DispatchQueue.main.async {
+            self.clientConnected = false
+            self.clientEndpointDescription = "Esperando PC (USB o Wi-Fi)…"
+        }
+    }
+}
+
+private func recvExact(fd: Int32, buffer: inout [UInt8], count: Int) -> Bool {
+    var received = 0
+    while received < count {
+        let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return Darwin.recv(fd, base.advanced(by: received), count - received, 0)
+        }
+        if n > 0 {
+            received += n
+        } else if n == 0 {
+            return false // EOF
+        } else {
+            if errno == EINTR { continue }
+            return false
+        }
+    }
+    return true
+}
+
+private func sendAll(fd: Int32, data: Data) -> Bool {
+    var sent = 0
+    let total = data.count
+    while sent < total {
+        let n = data.withUnsafeBytes { rawBuf -> Int in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return Darwin.send(fd, base.advanced(by: sent), total - sent, 0)
+        }
+        if n > 0 {
+            sent += n
+        } else if n < 0 && errno == EINTR {
+            continue
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+private func ipString(from addr: in_addr) -> String {
+    var a = addr
+    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+    guard inet_ntop(AF_INET, &a, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
+        return "0.0.0.0"
+    }
+    return String(cString: buf)
 }
 
 private func broadcastUdp(data: Data, port: UInt16) {
-    let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
     guard fd >= 0 else { return }
-    defer { close(fd) }
+    defer { Darwin.close(fd) }
 
     var broadcastEnable: Int32 = 1
-    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcastEnable, socklen_t(MemoryLayout<Int32>.size))
+    Darwin.setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcastEnable, socklen_t(MemoryLayout<Int32>.size))
 
     var addr = sockaddr_in()
     addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -238,7 +382,7 @@ private func broadcastUdp(data: Data, port: UInt16) {
         guard let base = rawBuf.baseAddress else { return }
         withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                _ = sendto(fd, base, data.count, 0, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                _ = Darwin.sendto(fd, base, data.count, 0, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
     }

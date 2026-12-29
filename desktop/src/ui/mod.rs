@@ -453,6 +453,12 @@ impl eframe::App for OpenCamoApp {
         }
 
         let stats = self.link_stats.read().clone();
+        if self.client.is_some() && !stats.connected {
+            self.client = None;
+            if let Some(d) = self.decoder.take() {
+                d.stop();
+            }
+        }
         let tel = self.telemetry.read().clone();
 
         // === WINDOWS 11 FLUENT HEADER BAR ===
