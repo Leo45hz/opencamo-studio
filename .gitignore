@@ -1,0 +1,6 @@
+/desktop/target/
+/ios/build/
+/ios/Payload/
+/ios/*.xcodeproj/
+/ios/*.ipa
+*.DS_Store
