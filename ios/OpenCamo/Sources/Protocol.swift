@@ -2,8 +2,9 @@ import Foundation
 
 enum OpenCamoProtocol {
     static let magic: [UInt8] = [0x4F, 0x43, 0x41, 0x4D] // "OCAM"
-    static let defaultTcpPort: UInt16 = 9876
-    static let defaultDiscoveryPort: UInt16 = 9877
+    static let defaultTcpPort: UInt16 = 54321
+    static let defaultDiscoveryPort: UInt16 = 54322
+    static let usbLoopbackPort: UInt16 = 54323
 
     enum MessageType: UInt8 {
         case video = 0x01

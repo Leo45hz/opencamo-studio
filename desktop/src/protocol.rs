@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"OCAM";
-pub const DEFAULT_TCP_PORT: u16 = 9876;
-pub const DEFAULT_DISCOVERY_PORT: u16 = 9877;
+pub const DEFAULT_TCP_PORT: u16 = 54321;
+pub const DEFAULT_DISCOVERY_PORT: u16 = 54322;
+pub const DEFAULT_USB_LOOPBACK_PORT: u16 = 54323;
 pub const MAX_PACKET_SIZE: usize = 32 * 1024 * 1024; // 32 MB safety cap
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

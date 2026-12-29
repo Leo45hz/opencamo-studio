@@ -13,6 +13,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private var deviceMap: [String: AVCaptureDevice] = [:]
 
     let encoder = HardwareEncoder()
+    var shouldEncodeFrame: (() -> Bool)?
 
     // Published state for SwiftUI HUD
     @Published var isRunning = false
@@ -625,7 +626,9 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        encoder.encode(sampleBuffer: sampleBuffer)
+        if shouldEncodeFrame?() ?? true {
+            encoder.encode(sampleBuffer: sampleBuffer)
+        }
 
         fpsFrameCount += 1
         let now = CFAbsoluteTimeGetCurrent()

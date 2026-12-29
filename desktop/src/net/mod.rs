@@ -1,6 +1,6 @@
 use crate::protocol::{
     read_message, write_control, write_ping, CameraControlCommand, DeviceTelemetry,
-    DiscoveryBeacon, FrameMessage, VideoPacket, DEFAULT_DISCOVERY_PORT,
+    DiscoveryBeacon, FrameMessage, VideoPacket, DEFAULT_DISCOVERY_PORT, DEFAULT_USB_LOOPBACK_PORT,
 };
 use crate::usb::connect_usb_port;
 use anyhow::{Context, Result};
@@ -130,7 +130,11 @@ impl StreamClient {
                 serial,
                 port,
             } => {
-                let s = connect_usb_port(*device_id, *port)?;
+                // Try dedicated 127.0.0.1 POSIX USB loopback port (54323) first, then NWListener port (54321)
+                let s = match connect_usb_port(*device_id, DEFAULT_USB_LOOPBACK_PORT) {
+                    Ok(sock) => sock,
+                    Err(_) => connect_usb_port(*device_id, *port)?,
+                };
                 (s, format!("USB ({})", &serial[..serial.len().min(8)]))
             }
             ConnectionTarget::Wifi { addr } => {

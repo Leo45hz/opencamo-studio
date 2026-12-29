@@ -667,7 +667,7 @@ impl eframe::App for OpenCamoApp {
                                         .collect();
                                     if wifi_devs.is_empty() {
                                         ui.label(text_caption(
-                                            "Buscando iPhones en tu red local (UDP 9877)…",
+                                            "Buscando iPhones en tu red local (UDP 54322)…",
                                         ));
                                     } else {
                                         for wd in &wifi_devs {

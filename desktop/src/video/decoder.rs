@@ -213,15 +213,19 @@ fn spawn_ffmpeg_decoder(
 ) -> Result<Child> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error"]);
+    // NOTE: Do NOT pass `-fflags nobuffer` here — in FFmpeg 9.x it discards the initial
+    // SPS/PPS/IDR keyframe consumed during stream probing on non-seekable pipe:0!
+    // `-fpsprobesize 0 -probesize 32768 -analyzeduration 0` rewinds the probe buffer
+    // cleanly and decodes from Frame #0 on both H.264 and HEVC!
     cmd.args([
-        "-fflags",
-        "nobuffer+discardcorrupt",
-        "-flags",
-        "low_delay",
+        "-fpsprobesize",
+        "0",
         "-probesize",
-        "500000",
+        "32768",
         "-analyzeduration",
         "0",
+        "-flags",
+        "low_delay",
     ]);
 
     match hwaccel {

@@ -57,9 +57,17 @@ final class HardwareEncoder {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let duration = CMSampleBufferGetDuration(sampleBuffer)
+        let pbWidth = Int32(CVPixelBufferGetWidth(imageBuffer))
+        let pbHeight = Int32(CVPixelBufferGetHeight(imageBuffer))
 
         queue.async { [weak self] in
-            guard let self = self, let session = self.session else { return }
+            guard let self = self else { return }
+            if self.session == nil || self.width != pbWidth || self.height != pbHeight {
+                self.width = pbWidth
+                self.height = pbHeight
+                self.recreateSessionLocked()
+            }
+            guard let session = self.session else { return }
             var frameProps: CFDictionary?
             if self.forceNextKeyframe {
                 self.forceNextKeyframe = false
