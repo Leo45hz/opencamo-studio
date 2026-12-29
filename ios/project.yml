@@ -14,6 +14,22 @@ targets:
       - path: OpenCamo/Sources
     info:
       path: OpenCamo/Info.plist
+      properties:
+        CFBundleDisplayName: OpenCamo
+        CFBundleShortVersionString: "0.1.1"
+        CFBundleVersion: "2"
+        LSRequiresIPhoneOS: true
+        NSCameraUsageDescription: "OpenCamo necesita acceso a la cámara de tu iPhone para transmitir video en alta calidad (hasta 4K 60fps) hacia OpenCamo Studio en tu PC."
+        NSLocalNetworkUsageDescription: "OpenCamo usa tu red local para autodetectar tu PC y transmitir video de baja latencia a OpenCamo Studio."
+        NSBonjourServices:
+          - _opencamo._tcp
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
     settings:
       base:
         PRODUCT_NAME: OpenCamo

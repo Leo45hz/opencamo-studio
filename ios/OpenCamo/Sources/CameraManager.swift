@@ -55,13 +55,13 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     override init() {
         super.init()
         UIDevice.current.isBatteryMonitoringEnabled = true
-        discoverDevices()
     }
 
     func start() {
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard granted, let self = self else { return }
             self.sessionQueue.async {
+                self.discoverDevices()
                 self.configureInitialSession()
             }
         }
@@ -484,9 +484,21 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         do {
             try device.lockForConfiguration()
             device.activeFormat = chosen
-            let frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
-            device.activeVideoMinFrameDuration = frameDuration
-            device.activeVideoMaxFrameDuration = frameDuration
+            if let range = chosen.videoSupportedFrameRateRanges.first(where: {
+                $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
+            }) ?? chosen.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
+                let desired = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+                let clamped: CMTime
+                if CMTimeCompare(desired, range.minFrameDuration) < 0 {
+                    clamped = range.minFrameDuration
+                } else if CMTimeCompare(desired, range.maxFrameDuration) > 0 {
+                    clamped = range.maxFrameDuration
+                } else {
+                    clamped = desired
+                }
+                device.activeVideoMinFrameDuration = clamped
+                device.activeVideoMaxFrameDuration = clamped
+            }
             device.unlockForConfiguration()
         } catch {
             print("[OpenCamo] Failed to set activeFormat: \(error)")
