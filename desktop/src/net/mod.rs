@@ -1,6 +1,7 @@
 use crate::protocol::{
     read_message, write_control, write_ping, CameraControlCommand, DeviceTelemetry,
-    DiscoveryBeacon, FrameMessage, VideoPacket, DEFAULT_DISCOVERY_PORT, DEFAULT_USB_LOOPBACK_PORT,
+    DiscoveryBeacon, FrameMessage, VideoPacket, DEFAULT_DISCOVERY_PORT, DEFAULT_TCP_PORT,
+    DEFAULT_USB_LOOPBACK_PORT,
 };
 use crate::usb::connect_usb_port;
 use anyhow::{Context, Result};
@@ -67,6 +68,35 @@ impl WifiDiscovery {
                     // Prune stale devices (> 8 seconds silent)
                     let mut map = devices_bg.write();
                     map.retain(|_, d| d.last_seen.elapsed() < Duration::from_secs(8));
+                }
+            })
+            .ok();
+
+        // Active TCP subnet scanner fallback (works even when Windows Firewall blocks UDP broadcast!)
+        let devices_scan = Arc::clone(&devices);
+        let stop_scan = Arc::clone(&stop);
+        std::thread::Builder::new()
+            .name("opencamo-lan-scanner".to_string())
+            .spawn(move || {
+                while !stop_scan.load(Ordering::Relaxed) {
+                    if devices_scan.read().is_empty() {
+                        if let Some(found_ip) = fast_scan_local_subnet(DEFAULT_TCP_PORT) {
+                            let mut map = devices_scan.write();
+                            map.entry(found_ip).or_insert_with(|| DiscoveredWifiDevice {
+                                ip: found_ip,
+                                port: DEFAULT_TCP_PORT,
+                                device_name: "iPhone (OpenCamo)".to_string(),
+                                model: "iPhone".to_string(),
+                                last_seen: Instant::now(),
+                            }).last_seen = Instant::now();
+                        }
+                    }
+                    for _ in 0..50 {
+                        if stop_scan.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
             })
             .ok();
@@ -138,15 +168,16 @@ impl StreamClient {
                 (s, format!("USB ({})", &serial[..serial.len().min(8)]))
             }
             ConnectionTarget::Wifi { addr } => {
-                let parsed: SocketAddr = addr
+                let normalized = normalize_host_port(addr, DEFAULT_TCP_PORT);
+                let parsed: SocketAddr = normalized
                     .parse()
-                    .with_context(|| format!("Dirección IP:puerto inválida: {addr}"))?;
+                    .with_context(|| format!("IP inválida: '{addr}' (ejemplo: 192.168.1.177)"))?;
                 let s = TcpStream::connect_timeout(&parsed, Duration::from_secs(3))
-                    .with_context(|| format!("No se pudo conectar a {addr}"))?;
+                    .with_context(|| format!("No responde el iPhone en {normalized} (abre OpenCamo en el iPhone)"))?;
                 let _ = s.set_nodelay(true);
                 s.set_read_timeout(Some(Duration::from_secs(5)))?;
                 s.set_write_timeout(Some(Duration::from_secs(3)))?;
-                (s, format!("Wi-Fi ({addr})"))
+                (s, format!("Wi-Fi ({})", parsed.ip()))
             }
         };
 
@@ -302,4 +333,68 @@ fn now_micros() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
+}
+
+/// Accepts bare IPv4 like `192.168.1.177` (auto-appending `:54321`) or full `192.168.1.177:54321`.
+pub fn normalize_host_port(input: &str, default_port: u16) -> String {
+    let trimmed = input.trim();
+    if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:{default_port}")
+    }
+}
+
+/// Scans the PC's local /24 subnet (plus 172.20.10.1 iPhone USB Hotspot) for an open OpenCamo TCP port
+/// in ~350ms using parallel non-blocking connect timeouts, bypassing Windows UDP Firewall blocks.
+fn fast_scan_local_subnet(port: u16) -> Option<IpAddr> {
+    // 1) Check iPhone USB Personal Hotspot gateway first (instant)
+    let hotspot: SocketAddr = format!("172.20.10.1:{port}").parse().ok()?;
+    if TcpStream::connect_timeout(&hotspot, Duration::from_millis(80)).is_ok() {
+        return Some(hotspot.ip());
+    }
+
+    // 2) Determine local LAN IPv4 prefix by binding a UDP socket toward a LAN route
+    let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("192.168.1.1:80").ok()?;
+    let local_ip = match probe.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => return None,
+    };
+    let octets = local_ip.octets();
+    if octets[0] == 127 {
+        return None;
+    }
+
+    let found = Arc::new(RwLock::new(None::<IpAddr>));
+    let mut handles = Vec::new();
+
+    // Scan 1..=254 in 8 fast batches of ~32 threads (110ms timeout each -> ~350ms total)
+    for chunk_start in (1u8..=254).step_by(32) {
+        if found.read().is_some() {
+            break;
+        }
+        let chunk_end = chunk_start.saturating_add(31).min(254);
+        for host in chunk_start..=chunk_end {
+            if host == octets[3] {
+                continue;
+            }
+            let found_c = Arc::clone(&found);
+            let target = SocketAddr::from(([octets[0], octets[1], octets[2], host], port));
+            handles.push(std::thread::spawn(move || {
+                if found_c.read().is_some() {
+                    return;
+                }
+                if TcpStream::connect_timeout(&target, Duration::from_millis(110)).is_ok() {
+                    *found_c.write() = Some(target.ip());
+                }
+            }));
+        }
+        for h in handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+
+    let res = *found.read();
+    res
 }

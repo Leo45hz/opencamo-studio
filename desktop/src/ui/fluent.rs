@@ -1,162 +1,148 @@
+//! Minimalist Flat Windows 11 Theme matching Leo45hz's `Shorts Studio 4K` aesthetic:
+//! - Unified flat dark surfaces (`#161618` base, `#1A1A1D` side inspector, `#111113` video stage)
+//! - Zero nested card boxes — clean `1px` hairline dividers (`#2A2A30`) only
+//! - Soft pastel lavender accent (`#C4A7FF`, hover `#D4BEFF`, dark ink `#1A112A`)
+//! - Thin minimalist sliders with lavender progress fill and crisp pure-white circular thumb (`#FFFFFF`)
+
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
     Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::ops::RangeInclusive;
 
-// Official Windows 11 Dark Mode Fluent Design color tokens
-pub const BG_MICA: Color32 = Color32::from_rgb(32, 32, 32); // #202020
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(37, 37, 37); // #252525
-pub const BG_CARD: Color32 = Color32::from_rgb(45, 45, 45); // #2D2D2D
-pub const BG_CONTROL: Color32 = Color32::from_rgb(56, 56, 56); // #383838
-pub const BG_CONTROL_HOVER: Color32 = Color32::from_rgb(66, 66, 66); // #424242
-pub const BG_CONTROL_ACTIVE: Color32 = Color32::from_rgb(48, 48, 48); // #303030
-pub const BG_WELL: Color32 = Color32::from_rgb(24, 24, 24); // #181818
-pub const BG_STAGE: Color32 = Color32::from_rgb(18, 18, 18); // #121212
+// Exact palette tokens from Leo45hz/stream-studio-4k (Shorts Studio 4K)
+pub const WIN_BG: Color32 = Color32::from_rgb(0x16, 0x16, 0x18); // #161618 Unified main surface
+pub const WIN_PANEL: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1D); // #1A1A1D Subtle side panel
+pub const WIN_DIVIDER: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x30); // #2A2A30 1px hairline divider
+pub const WIN_CONTROL: Color32 = Color32::from_rgb(0x25, 0x25, 0x2A); // #25252A Discreet secondary button
+pub const WIN_CONTROL_HOV: Color32 = Color32::from_rgb(0x30, 0x30, 0x37); // #303037 Smooth hover
+pub const WIN_INPUT: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x22); // #1E1E22 Flat text input
+pub const WIN_BORDER: Color32 = Color32::from_rgb(0x31, 0x31, 0x38); // #313138 Subtle control border
+pub const WIN_CANVAS: Color32 = Color32::from_rgb(0x11, 0x11, 0x13); // #111113 Clean video stage
 
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 16);
-pub const BORDER_CONTROL: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 26);
+pub const WIN_TEXT: Color32 = Color32::from_rgb(0xEC, 0xEC, 0xEF); // #ECECEF Primary text
+pub const WIN_TEXT_SEC: Color32 = Color32::from_rgb(0x9A, 0x9A, 0xA6); // #9A9AA6 Secondary text
+pub const WIN_TEXT_MUTED: Color32 = Color32::from_rgb(0x6B, 0x6B, 0x76); // #6B6B76 Muted caption
 
-pub const ACCENT: Color32 = Color32::from_rgb(96, 205, 255); // #60CDFF Win11 Dark Accent
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(120, 215, 255);
-pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(76, 194, 255);
-pub const ACCENT_TEXT: Color32 = Color32::from_rgb(12, 12, 12);
+pub const WIN_ACCENT: Color32 = Color32::from_rgb(0xC4, 0xA7, 0xFF); // #C4A7FF Pastel lavender
+pub const WIN_ACCENT_HOV: Color32 = Color32::from_rgb(0xD4, 0xBE, 0xFF); // #D4BEFF
+pub const WIN_ACCENT_TEXT: Color32 = Color32::from_rgb(0x1A, 0x11, 0x2A); // #1A112A
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 244);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(198, 198, 198);
-pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(142, 142, 142);
+pub const WIN_OK: Color32 = Color32::from_rgb(0x6C, 0xCB, 0x5F); // #6CCB5F
+pub const WIN_WARN: Color32 = Color32::from_rgb(0xF7, 0xB9, 0x55);
+pub const WIN_ERR: Color32 = Color32::from_rgb(0xFF, 0x99, 0xA4); // #FF99A4
 
-pub const SUCCESS: Color32 = Color32::from_rgb(108, 203, 95); // #6CCB5F
-pub const WARNING: Color32 = Color32::from_rgb(247, 185, 85);
-pub const DANGER: Color32 = Color32::from_rgb(255, 153, 164);
-
-pub fn semibold_family() -> FontFamily {
+pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
-pub fn text_title(text: impl Into<String>) -> RichText {
-    RichText::new(text)
-        .font(FontId::new(14.0, semibold_family()))
-        .color(TEXT_PRIMARY)
-}
-
-pub fn text_card_header(text: impl Into<String>) -> RichText {
-    RichText::new(text)
-        .font(FontId::new(13.0, semibold_family()))
-        .color(TEXT_PRIMARY)
-}
-
-pub fn text_caption(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(11.5).color(TEXT_TERTIARY)
-}
-
-/// Loads native Windows 11 Segoe UI fonts and configures Fluent Design visuals & spacing.
-pub fn install_win11_theme(ctx: &egui::Context) {
+pub fn install_minimal_theme(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    let regular_loaded = try_load_system_font(&mut fonts, "segoe_ui", "C:\\Windows\\Fonts\\segoeui.ttf");
-    let semibold_loaded = try_load_system_font(&mut fonts, "segoe_ui_sb", "C:\\Windows\\Fonts\\seguisb.ttf");
-    let sym_loaded = try_load_system_font(&mut fonts, "segoe_sym", "C:\\Windows\\Fonts\\seguisym.ttf");
-    let mono_loaded = try_load_system_font(&mut fonts, "consolas", "C:\\Windows\\Fonts\\consola.ttf");
+    let reg = try_load_font(&mut fonts, "segoe_ui", "C:\\Windows\\Fonts\\segoeui.ttf");
+    let sb = try_load_font(&mut fonts, "segoe_sb", "C:\\Windows\\Fonts\\seguisb.ttf");
+    let sym = try_load_font(&mut fonts, "segoe_sym", "C:\\Windows\\Fonts\\seguisym.ttf");
+    let mono = try_load_font(&mut fonts, "consolas", "C:\\Windows\\Fonts\\consola.ttf");
 
-    if regular_loaded {
+    if reg {
         if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
             fam.insert(0, "segoe_ui".to_owned());
-            if sym_loaded {
+            if sym {
                 fam.insert(1, "segoe_sym".to_owned());
             }
         }
     }
 
-    let mut sb_list = Vec::new();
-    if semibold_loaded {
-        sb_list.push("segoe_ui_sb".to_owned());
+    let mut sb_fam = Vec::new();
+    if sb {
+        sb_fam.push("segoe_sb".to_owned());
     }
-    if regular_loaded {
-        sb_list.push("segoe_ui".to_owned());
+    if reg {
+        sb_fam.push("segoe_ui".to_owned());
     }
-    if sym_loaded {
-        sb_list.push("segoe_sym".to_owned());
+    if sym {
+        sb_fam.push("segoe_sym".to_owned());
     }
-    if sb_list.is_empty() {
-        if let Some(default_prop) = fonts.families.get(&FontFamily::Proportional) {
-            sb_list = default_prop.clone();
+    if sb_fam.is_empty() {
+        if let Some(def) = fonts.families.get(&FontFamily::Proportional) {
+            sb_fam = def.clone();
         }
     }
-    fonts.families.insert(semibold_family(), sb_list);
+    fonts.families.insert(semibold(), sb_fam);
 
-    if mono_loaded {
+    if mono {
         if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
             fam.insert(0, "consolas".to_owned());
         }
     }
-
     ctx.set_fonts(fonts);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = vec2(8.0, 8.0);
-    style.spacing.button_padding = vec2(12.0, 6.0);
+    style.spacing.button_padding = vec2(11.0, 5.0);
     style.spacing.window_margin = Margin::same(12);
-    style.spacing.combo_height = 220.0;
     style.spacing.scroll = egui::style::ScrollStyle::floating();
 
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_MICA;
-    visuals.window_fill = BG_CARD;
-    visuals.faint_bg_color = BG_WELL;
-    visuals.extreme_bg_color = BG_WELL;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.window_corner_radius = CornerRadius::same(8);
-    visuals.menu_corner_radius = CornerRadius::same(8);
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_CONTROL);
-    visuals.popup_shadow = egui::epaint::Shadow {
-        offset: [0, 6],
-        blur: 18,
-        spread: 0,
-        color: Color32::from_black_alpha(120),
-    };
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = WIN_BG;
+    v.window_fill = WIN_PANEL;
+    v.faint_bg_color = WIN_INPUT;
+    v.extreme_bg_color = WIN_INPUT;
+    v.override_text_color = Some(WIN_TEXT);
+    v.window_corner_radius = CornerRadius::same(6);
+    v.menu_corner_radius = CornerRadius::same(6);
+    v.window_stroke = Stroke::new(1.0_f32, WIN_BORDER);
 
-    visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    v.selection.bg_fill = WIN_ACCENT;
+    v.selection.stroke = Stroke::new(1.0_f32, WIN_ACCENT_TEXT);
 
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    v.widgets.noninteractive.bg_fill = WIN_PANEL;
+    v.widgets.noninteractive.weak_bg_fill = WIN_PANEL;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, WIN_DIVIDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, WIN_TEXT_SEC);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
-    visuals.widgets.inactive.bg_fill = BG_CONTROL;
-    visuals.widgets.inactive.weak_bg_fill = BG_CONTROL;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_CONTROL);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+    v.widgets.inactive.bg_fill = WIN_CONTROL;
+    v.widgets.inactive.weak_bg_fill = WIN_CONTROL;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, WIN_BORDER);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, WIN_TEXT);
+    v.widgets.inactive.corner_radius = CornerRadius::same(6);
 
-    visuals.widgets.hovered.bg_fill = BG_CONTROL_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = BG_CONTROL_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 42));
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
-    visuals.widgets.hovered.expansion = 0.0;
+    v.widgets.hovered.bg_fill = WIN_CONTROL_HOV;
+    v.widgets.hovered.weak_bg_fill = WIN_CONTROL_HOV;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, WIN_ACCENT);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.hovered.corner_radius = CornerRadius::same(6);
+    v.widgets.hovered.expansion = 0.0;
 
-    visuals.widgets.active.bg_fill = BG_CONTROL_ACTIVE;
-    visuals.widgets.active.weak_bg_fill = BG_CONTROL_ACTIVE;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(5);
-    visuals.widgets.active.expansion = 0.0;
+    v.widgets.active.bg_fill = WIN_CONTROL;
+    v.widgets.active.weak_bg_fill = WIN_CONTROL;
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, WIN_ACCENT);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.active.corner_radius = CornerRadius::same(6);
+    v.widgets.active.expansion = 0.0;
 
-    visuals.widgets.open.bg_fill = BG_CONTROL_HOVER;
-    visuals.widgets.open.weak_bg_fill = BG_CONTROL_HOVER;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.open.corner_radius = CornerRadius::same(5);
+    v.widgets.open.bg_fill = WIN_CONTROL_HOV;
+    v.widgets.open.weak_bg_fill = WIN_CONTROL_HOV;
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, WIN_ACCENT);
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.open.corner_radius = CornerRadius::same(6);
 
-    style.visuals = visuals;
+    style.visuals = v;
     ctx.set_style(style);
 }
 
-/// Applies native Windows 11 DWM styling (immersive dark titlebar, seamless #202020 caption color,
-/// and rounded corners) to the OpenCamo Studio HWND.
+fn try_load_font(fonts: &mut FontDefinitions, key: &str, path: &str) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    fonts
+        .font_data
+        .insert(key.to_owned(), std::sync::Arc::new(FontData::from_owned(bytes)));
+    true
+}
+
+/// Applies exact Shorts Studio 4K DWM Window Chrome (`#161618` caption + `#2A2A2E` border + rounded corners).
 #[cfg(windows)]
 pub fn apply_win11_native_titlebar() {
     use std::ffi::OsStr;
@@ -171,20 +157,19 @@ pub fn apply_win11_native_titlebar() {
     ) -> i32;
 
     unsafe {
-        let Ok(user32) = libloading::Library::new("user32.dll") else {
+        let (Ok(user32), Ok(dwmapi)) = (
+            libloading::Library::new("user32.dll"),
+            libloading::Library::new("dwmapi.dll"),
+        ) else {
             return;
         };
-        let Ok(dwmapi) = libloading::Library::new("dwmapi.dll") else {
-            return;
-        };
-        let Ok(find_window): Result<libloading::Symbol<FindWindowWFn>, _> =
-            user32.get(b"FindWindowW\0")
-        else {
-            return;
-        };
-        let Ok(dwm_set): Result<libloading::Symbol<DwmSetWindowAttributeFn>, _> =
-            dwmapi.get(b"DwmSetWindowAttribute\0")
-        else {
+        let (Ok(find_window), Ok(dwm_set)): (
+            Result<libloading::Symbol<FindWindowWFn>, _>,
+            Result<libloading::Symbol<DwmSetWindowAttributeFn>, _>,
+        ) = (
+            user32.get(b"FindWindowW\0"),
+            dwmapi.get(b"DwmSetWindowAttribute\0"),
+        ) else {
             return;
         };
 
@@ -197,219 +182,124 @@ pub fn apply_win11_native_titlebar() {
             return;
         }
 
-        // DWMWA_USE_IMMERSIVE_DARK_MODE (20) = TRUE
         let dark: u32 = 1;
         let _ = dwm_set(hwnd, 20, &dark as *const u32 as *const _, 4);
-
-        // DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUND (2)
         let round: u32 = 2;
         let _ = dwm_set(hwnd, 33, &round as *const u32 as *const _, 4);
-
-        // DWMWA_CAPTION_COLOR (35) = 0x00202020 (BGR for #202020 BG_MICA)
-        let caption_bgr: u32 = 0x0020_2020;
+        let border_bgr: u32 = 0x0030_2A2A;
+        let _ = dwm_set(hwnd, 34, &border_bgr as *const u32 as *const _, 4);
+        let caption_bgr: u32 = 0x0018_1616; // BGR for #161618
         let _ = dwm_set(hwnd, 35, &caption_bgr as *const u32 as *const _, 4);
-
-        // DWMWA_TEXT_COLOR (36) = 0x00F4F4F4 (crisp light caption text)
-        let text_bgr: u32 = 0x00F4_F4F4;
-        let _ = dwm_set(hwnd, 36, &text_bgr as *const u32 as *const _, 4);
     }
 }
 
 #[cfg(not(windows))]
 pub fn apply_win11_native_titlebar() {}
 
-fn try_load_system_font(fonts: &mut FontDefinitions, key: &str, path: &str) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    fonts
-        .font_data
-        .insert(key.to_owned(), std::sync::Arc::new(FontData::from_owned(bytes)));
-    true
+/// Minimalist 1px horizontal hairline divider (no nested boxes!).
+pub fn divider_h(ui: &mut Ui) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 9.0), Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [pos2(rect.left(), y), pos2(rect.right(), y)],
+        Stroke::new(1.0_f32, WIN_DIVIDER),
+    );
 }
 
-/// Elevated Windows 11 Settings-style card (`#2D2D2D`, 8px rounded corners, subtle hairline stroke).
-pub fn win11_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add_contents(ui);
-        });
+pub fn section_title(ui: &mut Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .font(FontId::new(13.0, semibold()))
+            .color(WIN_TEXT),
+    );
 }
 
-/// Official Windows 11 Accent Filled Button (`#60CDFF` with crisp dark text).
-pub fn win11_accent_button(ui: &mut Ui, label: &str) -> Response {
-    let desired = vec2(ui.available_width().min(130.0).max(88.0), 30.0);
-    win11_accent_button_sized(ui, label, desired)
-}
-
-pub fn win11_accent_button_sized(ui: &mut Ui, label: &str, size: Vec2) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+/// Primary pastel lavender button (`#C4A7FF` fill, `#1A112A` semibold text, 6px radius).
+pub fn accent_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if response.is_pointer_button_down_on() {
-            ACCENT_PRESSED
-        } else if response.hovered() {
-            ACCENT_HOVER
-        } else {
-            ACCENT
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+        let fill = if resp.hovered() { WIN_ACCENT_HOV } else { WIN_ACCENT };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             label,
-            FontId::new(12.5, semibold_family()),
-            ACCENT_TEXT,
+            FontId::new(12.5, semibold()),
+            WIN_ACCENT_TEXT,
         );
     }
-    response
+    resp
 }
 
-/// Authentic Windows 11 ToggleSwitch with animated knob and hover expansion.
-pub fn win11_toggle(ui: &mut Ui, on: &mut bool) -> Response {
-    let desired_size = vec2(40.0, 20.0);
-    let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
+/// Discreet flat secondary button (`#25252A` fill, `#313138` 1px border, 6px radius).
+pub fn flat_button(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let font = FontId::new(12.0, if active { semibold() } else { FontFamily::Proportional });
+    let (fill, text_col, stroke) = if active {
+        (WIN_ACCENT, WIN_ACCENT_TEXT, Stroke::NONE)
+    } else {
+        (WIN_CONTROL, WIN_TEXT, Stroke::new(1.0_f32, WIN_BORDER))
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).font(font).color(text_col))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(6)),
+    )
+}
+
+/// Header pill selector identical to `Shorts 9:16 | YouTube 16:9` in Shorts Studio 4K!
+pub fn header_pill_toggle<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, val: T, label: &str) -> bool {
+    let selected = *current == val;
+    let resp = flat_button(ui, label, selected);
+    if resp.clicked() && !selected {
+        *current = val;
+        true
+    } else {
+        false
     }
-
-    if ui.is_rect_visible(rect) {
-        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
-        let radius = rect.height() * 0.5;
-
-        let track_fill = if *on {
-            if response.hovered() {
-                ACCENT_HOVER
-            } else {
-                ACCENT
-            }
-        } else if response.hovered() {
-            Color32::from_rgb(52, 52, 52)
-        } else {
-            Color32::from_rgb(38, 38, 38)
-        };
-
-        let track_stroke = if *on {
-            Stroke::NONE
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgb(154, 154, 154))
-        };
-
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(radius as u8),
-            track_fill,
-            track_stroke,
-            StrokeKind::Inside,
-        );
-
-        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
-        let knob_r = if response.hovered() { 6.6 } else { 5.8 };
-        let knob_color = if *on {
-            ACCENT_TEXT
-        } else {
-            Color32::from_rgb(208, 208, 208)
-        };
-
-        ui.painter()
-            .circle_filled(pos2(knob_x, rect.center().y), knob_r, knob_color);
-    }
-
-    response
 }
 
-/// Full-width Windows 11 Settings toggle row (title + optional caption on left, switch on right).
-pub fn win11_toggle_row(ui: &mut Ui, title: &str, subtitle: Option<&str>, on: &mut bool) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(12.5).color(TEXT_PRIMARY));
-            if let Some(sub) = subtitle {
-                ui.label(RichText::new(sub).size(11.0).color(TEXT_TERTIARY));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if win11_toggle(ui, on).changed() {
-                changed = true;
-            }
-        });
-    });
-    changed
-}
-
-/// Windows 11 Segmented Pill / Navigation Pivot control with active bottom accent bar.
-pub fn win11_segmented<T: PartialEq + Copy>(
-    ui: &mut Ui,
-    current: &mut T,
-    options: &[(T, &str)],
-) -> bool {
+/// Recessed segmented bar matching `Automático | Manual y cola` in Shorts Studio 4K.
+pub fn segmented_tabs<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, items: &[(T, &str)]) -> bool {
     let mut changed = false;
     let total_w = ui.available_width();
-    let count = options.len().max(1) as f32;
-    let seg_h = 30.0;
+    let n = items.len().max(1) as f32;
 
     egui::Frame::NONE
-        .fill(BG_WELL)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .fill(Color32::from_rgb(0x13, 0x13, 0x16))
+        .stroke(Stroke::new(1.0_f32, WIN_DIVIDER))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                let item_w = ((total_w - 6.0 - 3.0 * (count - 1.0)) / count).max(40.0);
-
-                for &(val, label) in options {
-                    let selected = *current == val;
-                    let (rect, resp) = ui.allocate_exact_size(vec2(item_w, seg_h - 6.0), Sense::click());
-                    if resp.clicked() && !selected {
-                        *current = val;
+                let item_w = ((total_w - 6.0 - 3.0 * (n - 1.0)) / n).max(36.0);
+                for &(v, lbl) in items {
+                    let sel = *current == v;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(item_w, 24.0), Sense::click());
+                    if resp.clicked() && !sel {
+                        *current = v;
                         changed = true;
                     }
-
                     if ui.is_rect_visible(rect) {
-                        if selected {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(5), BG_CONTROL);
-                            // Signature Windows 11 bottom accent pill indicator
-                            let bar_w = (rect.width() * 0.42).clamp(16.0, 34.0);
-                            let bar_rect = Rect::from_center_size(
-                                pos2(rect.center().x, rect.bottom() - 2.0),
-                                vec2(bar_w, 2.5),
-                            );
-                            ui.painter()
-                                .rect_filled(bar_rect, CornerRadius::same(2), ACCENT);
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(
+                        if sel {
+                            ui.painter().rect(
                                 rect,
                                 CornerRadius::same(5),
-                                Color32::from_rgba_premultiplied(255, 255, 255, 10),
+                                WIN_CONTROL_HOV,
+                                Stroke::new(1.0_f32, WIN_BORDER),
+                                StrokeKind::Inside,
                             );
-                        }
-
-                        let text_color = if selected {
-                            TEXT_PRIMARY
                         } else if resp.hovered() {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_SECONDARY
-                        };
-                        let font = if selected {
-                            FontId::new(12.0, semibold_family())
-                        } else {
-                            FontId::proportional(12.0)
-                        };
+                            ui.painter().rect_filled(rect, CornerRadius::same(5), WIN_INPUT);
+                        }
                         ui.painter().text(
-                            rect.center() - vec2(0.0, if selected { 0.5 } else { 0.0 }),
+                            rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            label,
-                            font,
-                            text_color,
+                            lbl,
+                            FontId::new(11.5, if sel { semibold() } else { FontFamily::Proportional }),
+                            if sel { WIN_TEXT } else { WIN_TEXT_SEC },
                         );
                     }
                 }
@@ -418,51 +308,52 @@ pub fn win11_segmented<T: PartialEq + Copy>(
     changed
 }
 
-/// Sleek Windows 11 Fluent Slider: label on left, formatted readout on right, thin accent track + circular thumb.
-pub fn win11_slider(
+/// Inline horizontal slider matching `Mínimo ---●----- 1m 05s` in Shorts Studio 4K:
+/// Muted label on left, thin 3px track (`#2E2E36` bg + `#C4A7FF` fill) + solid pure-white circle thumb (`#FFFFFF`),
+/// and crisp value readout on the right!
+pub fn inline_slider(
     ui: &mut Ui,
     label: &str,
-    value_display: &str,
+    value_text: &str,
     value: &mut f32,
     range: RangeInclusive<f32>,
     logarithmic: bool,
 ) -> bool {
     let mut changed = false;
+    let row_h = 22.0;
 
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(value_display)
-                        .monospace()
-                        .size(11.5)
-                        .color(TEXT_PRIMARY),
-                );
-            });
-        });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        // Left fixed-width label
+        let (lbl_rect, _) = ui.allocate_exact_size(vec2(78.0, row_h), Sense::hover());
+        ui.painter().text(
+            pos2(lbl_rect.left(), lbl_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(11.5),
+            WIN_TEXT_SEC,
+        );
 
-        let track_h = 20.0;
-        let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(vec2(width, track_h), Sense::click_and_drag());
+        // Right value width reservation
+        let val_w = 54.0;
+        let slider_w = (ui.available_width() - val_w - 8.0).max(60.0);
+        let (s_rect, resp) = ui.allocate_exact_size(vec2(slider_w, row_h), Sense::click_and_drag());
 
         let min = *range.start();
         let max = *range.end();
-        let pad = 8.0;
-        let usable_left = rect.left() + pad;
-        let usable_right = (rect.right() - pad).max(usable_left + 1.0);
+        let pad = 6.0;
+        let left = s_rect.left() + pad;
+        let right = (s_rect.right() - pad).max(left + 1.0);
 
-        let value_to_t = |v: f32| -> f32 {
-            let clamped = v.clamp(min, max);
+        let val_to_t = |v: f32| -> f32 {
+            let c = v.clamp(min, max);
             if logarithmic && min > 0.0 && max > min {
-                ((clamped.ln() - min.ln()) / (max.ln() - min.ln())).clamp(0.0, 1.0)
+                ((c.ln() - min.ln()) / (max.ln() - min.ln())).clamp(0.0, 1.0)
             } else {
-                ((clamped - min) / (max - min).max(1e-6)).clamp(0.0, 1.0)
+                ((c - min) / (max - min).max(1e-6)).clamp(0.0, 1.0)
             }
         };
-
-        let t_to_value = |t: f32| -> f32 {
+        let t_to_val = |t: f32| -> f32 {
             let tc = t.clamp(0.0, 1.0);
             if logarithmic && min > 0.0 && max > min {
                 (min.ln() + tc * (max.ln() - min.ln())).exp()
@@ -471,103 +362,88 @@ pub fn win11_slider(
             }
         };
 
-        if (response.dragged() || response.clicked()) && response.interact_pointer_pos().is_some() {
-            let px = response.interact_pointer_pos().unwrap().x;
-            let t = (px - usable_left) / (usable_right - usable_left);
-            let new_val = t_to_value(t);
-            if (*value - new_val).abs() > 1e-5 {
-                *value = new_val;
+        if (resp.dragged() || resp.clicked()) && resp.interact_pointer_pos().is_some() {
+            let px = resp.interact_pointer_pos().unwrap().x;
+            let nv = t_to_val((px - left) / (right - left));
+            if (*value - nv).abs() > 1e-5 {
+                *value = nv;
                 changed = true;
             }
         }
 
-        if ui.is_rect_visible(rect) {
-            let t = value_to_t(*value);
-            let thumb_x = egui::lerp(usable_left..=usable_right, t);
-            let cy = rect.center().y;
+        if ui.is_rect_visible(s_rect) {
+            let t = val_to_t(*value);
+            let tx = egui::lerp(left..=right, t);
+            let cy = s_rect.center().y;
 
-            // Inactive track
-            let full_track = Rect::from_min_max(pos2(usable_left, cy - 2.0), pos2(usable_right, cy + 2.0));
+            let bg_track = Rect::from_min_max(pos2(left, cy - 1.5), pos2(right, cy + 1.5));
             ui.painter()
-                .rect_filled(full_track, CornerRadius::same(2), Color32::from_rgb(82, 82, 82));
+                .rect_filled(bg_track, CornerRadius::same(2), Color32::from_rgb(0x32, 0x32, 0x3B));
 
-            // Active accent fill
-            let active_track = Rect::from_min_max(pos2(usable_left, cy - 2.0), pos2(thumb_x, cy + 2.0));
+            let fg_track = Rect::from_min_max(pos2(left, cy - 1.5), pos2(tx, cy + 1.5));
             ui.painter()
-                .rect_filled(active_track, CornerRadius::same(2), ACCENT);
+                .rect_filled(fg_track, CornerRadius::same(2), WIN_ACCENT);
 
-            // Signature Windows 11 dual-layer circular thumb
-            let outer_r = 8.5;
-            let inner_r = if response.dragged() {
-                4.0
-            } else if response.hovered() {
-                5.8
-            } else {
-                4.8
-            };
-            ui.painter().circle(
-                pos2(thumb_x, cy),
-                outer_r,
-                Color32::from_rgb(66, 66, 66),
-                Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 35)),
-            );
-            ui.painter().circle_filled(pos2(thumb_x, cy), inner_r, ACCENT);
+            let r = if resp.hovered() || resp.dragged() { 6.2 } else { 5.2 };
+            ui.painter().circle_filled(pos2(tx, cy), r, Color32::WHITE);
         }
+
+        let (v_rect, _) = ui.allocate_exact_size(vec2(val_w, row_h), Sense::hover());
+        ui.painter().text(
+            pos2(v_rect.right(), v_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            value_text,
+            FontId::new(11.5, semibold()),
+            WIN_ACCENT,
+        );
     });
 
     changed
 }
 
-/// Subtle translucent Windows 11 status pill with colored status dot.
-pub fn win11_status_badge(ui: &mut Ui, text: &str, dot_color: Color32) {
-    egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(45, 45, 45, 220))
-        .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-                ui.label(
-                    RichText::new(text)
-                        .font(FontId::new(11.5, semibold_family()))
-                        .color(TEXT_PRIMARY),
-                );
-            });
+/// Minimalist toggle switch with pastel lavender active fill.
+pub fn minimal_toggle_row(ui: &mut Ui, label: &str, sub: Option<&str>, on: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(label).size(12.0).color(WIN_TEXT));
+            if let Some(s) = sub {
+                ui.label(RichText::new(s).size(10.5).color(WIN_TEXT_MUTED));
+            }
         });
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 18.0), Sense::click());
+            if resp.clicked() {
+                *on = !*on;
+                changed = true;
+            }
+            if ui.is_rect_visible(rect) {
+                let anim = ui.ctx().animate_bool_responsive(resp.id, *on);
+                let r = rect.height() * 0.5;
+                let fill = if *on { WIN_ACCENT } else { WIN_CONTROL };
+                let stroke = if *on {
+                    Stroke::NONE
+                } else {
+                    Stroke::new(1.0_f32, WIN_BORDER)
+                };
+                ui.painter()
+                    .rect(rect, CornerRadius::same(r as u8), fill, stroke, StrokeKind::Inside);
+                let kx = egui::lerp((rect.left() + r)..=(rect.right() - r), anim);
+                let kc = if *on { WIN_ACCENT_TEXT } else { WIN_TEXT_SEC };
+                ui.painter().circle_filled(pos2(kx, rect.center().y), 5.2, kc);
+            }
+        });
+    });
+    changed
 }
 
-/// Clean translucent Acrylic floating button for the video preview dock.
-pub fn win11_dock_chip(ui: &mut Ui, label: &str, active: bool) -> bool {
-    let text_color = if active { ACCENT_TEXT } else { TEXT_PRIMARY };
-    let fill = if active {
-        ACCENT
-    } else {
-        Color32::from_rgba_unmultiplied(54, 54, 54, 215)
-    };
-    let stroke = if active {
-        Stroke::NONE
-    } else {
-        Stroke::new(1.0_f32, BORDER_CONTROL)
-    };
-
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(FontId::new(
-                12.0,
-                if active {
-                    semibold_family()
-                } else {
-                    FontFamily::Proportional
-                },
-            ))
-            .color(text_color),
-    )
-    .fill(fill)
-    .stroke(stroke)
-    .corner_radius(CornerRadius::same(14));
-
-    ui.add(btn).clicked()
+/// Small status dot + label matching `• NVENC GPU  • Whisper GPU` in Shorts Studio 4K top right!
+pub fn status_dot_label(ui: &mut Ui, text: &str, dot_col: Color32, text_col: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (r, _) = ui.allocate_exact_size(vec2(6.0, 14.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 2.8, dot_col);
+        ui.label(RichText::new(text).size(11.5).color(text_col));
+    });
 }

@@ -90,7 +90,7 @@ fn base_request(message_type: &str) -> Dictionary {
 /// Lists all iOS devices currently attached over USB via Apple Mobile Device Service (usbmuxd).
 pub fn list_usb_devices() -> Result<Vec<UsbDevice>> {
     let addr: SocketAddr = USBMUXD_ADDR.parse().unwrap();
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
         .context("Apple Mobile Device Service (usbmuxd) no disponible en 127.0.0.1:27015")?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -194,22 +194,27 @@ impl UsbMonitor {
         std::thread::Builder::new()
             .name("opencamo-usb-monitor".to_string())
             .spawn(move || {
+                let mut consecutive_failures = 0u32;
                 while !stop_bg.load(Ordering::Relaxed) {
                     match list_usb_devices() {
                         Ok(devs) => {
+                            consecutive_failures = 0;
                             let mut s = state_bg.write();
                             s.service_available = true;
                             s.devices = devs;
                             s.last_error = None;
                         }
                         Err(e) => {
-                            let mut s = state_bg.write();
-                            s.service_available = false;
-                            s.devices.clear();
-                            s.last_error = Some(e.to_string());
+                            consecutive_failures += 1;
+                            if consecutive_failures >= 3 {
+                                let mut s = state_bg.write();
+                                s.service_available = false;
+                                s.devices.clear();
+                                s.last_error = Some(e.to_string());
+                            }
                         }
                     }
-                    for _ in 0..20 {
+                    for _ in 0..15 {
                         if stop_bg.load(Ordering::Relaxed) {
                             break;
                         }
