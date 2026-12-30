@@ -1,6 +1,6 @@
 mod fluent;
 
-use crate::net::{ConnectionTarget, LinkStats, StreamClient, WifiDiscovery};
+use crate::net::{ConnectionTarget, LanDiscovery, LinkStats, StreamClient};
 use crate::output::obs_srt::{ObsEncoder, ObsSrtOutput};
 use crate::output::virtual_cam::{
     install_opencamo_webcam_driver, is_virtual_cam_driver_installed,
@@ -9,8 +9,8 @@ use crate::output::virtual_cam::{
 use crate::protocol::{CameraControlCommand, DeviceTelemetry, VideoCodec, DEFAULT_TCP_PORT};
 use crate::usb::UsbMonitor;
 use crate::video::decoder::{probe_ffmpeg, HwAccelMode, VideoDecoder};
-use crate::video::processor::{process_rgba_frame, ImageAdjustments, Rotation};
-use crate::video::TestPatternGenerator;
+use crate::video::processor::{ImageAdjustments, Rotation};
+use crate::video::{ReadyPreviewFrame, TestPatternGenerator, VideoPipeline};
 use crossbeam_channel::bounded;
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Margin, Rect, RichText, Stroke,
@@ -19,6 +19,7 @@ use eframe::egui::{
 use fluent::*;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,12 +28,6 @@ enum RightTab {
     Camera,
     ManualPro,
     ColorOutput,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum ConnectMode {
-    Usb,
-    Wifi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,22 +58,13 @@ impl ResolutionPreset {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedConfig {
     last_ip: String,
-    connect_mode: ConnectMode,
-    #[serde(default = "default_true")]
-    auto_connect_lan: bool,
     adjustments: ImageAdjustments,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
             last_ip: "192.168.1.177".to_string(),
-            connect_mode: ConnectMode::Wifi,
-            auto_connect_lan: true,
             adjustments: ImageAdjustments::default(),
         }
     }
@@ -86,22 +72,20 @@ impl Default for PersistedConfig {
 
 pub struct OpenCamoApp {
     usb_monitor: UsbMonitor,
-    wifi_discovery: WifiDiscovery,
-    connect_mode: ConnectMode,
-    auto_connect_lan: bool,
-    last_auto_attempt: Instant,
+    lan_discovery: LanDiscovery,
     manual_ip: String,
     client: Option<StreamClient>,
     telemetry: Arc<RwLock<DeviceTelemetry>>,
     link_stats: Arc<RwLock<LinkStats>>,
 
+    // Zero-clone background video engine
+    pipeline: VideoPipeline,
     decoder: Option<VideoDecoder>,
     test_gen: Option<TestPatternGenerator>,
     test_mode_active: bool,
     hwaccel: HwAccelMode,
     ffmpeg_version: Option<String>,
-    last_frame_seq: u64,
-    processed_rgba: Vec<u8>,
+    ui_recycle_buf: Option<ReadyPreviewFrame>,
     processed_dims: (u32, u32),
     preview_texture: Option<TextureHandle>,
 
@@ -131,22 +115,19 @@ pub struct OpenCamoApp {
     adjustments: ImageAdjustments,
     active_preset_name: String,
 
-    // Outputs
-    obs_output: Option<ObsSrtOutput>,
+    // Outputs state mirror
     obs_encoder: ObsEncoder,
     obs_port: u16,
     obs_bitrate_mbps: f32,
-    virtual_cam: Option<VirtualCamOutput>,
+    vcam_enabled: bool,
     vcam_driver_installed: bool,
+    obs_enabled: bool,
     show_clean_feed: bool,
 
     // UI
     right_tab: RightTab,
     show_rule_of_thirds: bool,
     dwm_applied: bool,
-    ui_fps: f32,
-    frame_counter: u32,
-    fps_timer: Instant,
     toast_msg: Option<(String, Instant)>,
 }
 
@@ -162,25 +143,29 @@ impl OpenCamoApp {
         } else {
             None
         };
+        let vcam_enabled = initial_vcam.is_some();
+
+        let pipeline = VideoPipeline::start(
+            cfg.adjustments.clone(),
+            initial_vcam,
+            cc.egui_ctx.clone(),
+        );
 
         Self {
             usb_monitor: UsbMonitor::start(),
-            wifi_discovery: WifiDiscovery::start(Some(cfg.last_ip.clone())),
-            connect_mode: cfg.connect_mode,
-            auto_connect_lan: cfg.auto_connect_lan,
-            last_auto_attempt: Instant::now() - std::time::Duration::from_secs(10),
+            lan_discovery: LanDiscovery::start(),
             manual_ip: cfg.last_ip,
             client: None,
             telemetry: Arc::new(RwLock::new(DeviceTelemetry::default())),
             link_stats: Arc::new(RwLock::new(LinkStats::default())),
 
+            pipeline,
             decoder: None,
             test_gen: None,
             test_mode_active: false,
             hwaccel: HwAccelMode::Cuda,
             ffmpeg_version,
-            last_frame_seq: 0,
-            processed_rgba: Vec::new(),
+            ui_recycle_buf: None,
             processed_dims: (1920, 1080),
             preview_texture: None,
 
@@ -188,8 +173,8 @@ impl OpenCamoApp {
             res_preset: ResolutionPreset::Fhd1080,
             target_fps: 60,
             target_codec: VideoCodec::H264,
-            // 16 Mbps is the sweet spot for zero-lag Router LAN (PC Ethernet <-> Router <-> iPhone 5GHz Wi-Fi)
-            target_bitrate_mbps: 16.0,
+            // 14 Mbps smooth CBR eliminates Wi-Fi airtime bursts & stutters
+            target_bitrate_mbps: 14.0,
             hdr_10bit: false,
             iphone_zoom: 1.0,
             focus_mode: "auto".to_string(),
@@ -209,32 +194,30 @@ impl OpenCamoApp {
             adjustments: cfg.adjustments,
             active_preset_name: "Natural (Defecto)".to_string(),
 
-            obs_output: None,
             obs_encoder: ObsEncoder::NvencH264,
             obs_port: 49200,
-            obs_bitrate_mbps: 35.0,
-            virtual_cam: initial_vcam,
+            obs_bitrate_mbps: 30.0,
+            vcam_enabled,
             vcam_driver_installed,
+            obs_enabled: false,
             show_clean_feed: false,
 
             right_tab: RightTab::Camera,
             show_rule_of_thirds: false,
             dwm_applied: false,
-            ui_fps: 0.0,
-            frame_counter: 0,
-            fps_timer: Instant::now(),
             toast_msg: None,
         }
     }
 
     fn persist_now(&self) {
-        self.wifi_discovery.set_hint_ip(self.manual_ip.trim().to_string());
         let _ = save_config(&PersistedConfig {
             last_ip: self.manual_ip.trim().to_string(),
-            connect_mode: self.connect_mode,
-            auto_connect_lan: self.auto_connect_lan,
             adjustments: self.adjustments.clone(),
         });
+    }
+
+    fn sync_adjustments_to_worker(&self) {
+        *self.pipeline.adjustments.write() = self.adjustments.clone();
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -252,10 +235,17 @@ impl OpenCamoApp {
         self.persist_now();
 
         let (w, h) = self.res_preset.dims();
-        // Ultra-tight 2-frame queue prevents RAM buffering lag over Router LAN!
         let (video_tx, video_rx) = bounded(2);
 
-        match VideoDecoder::start(self.target_codec, w, h, self.hwaccel, video_rx, None) {
+        match VideoDecoder::start(
+            self.target_codec,
+            w,
+            h,
+            self.hwaccel,
+            video_rx,
+            self.pipeline.frame_tx.clone(),
+            self.pipeline.recycle_rx.clone(),
+        ) {
             Ok(dec) => self.decoder = Some(dec),
             Err(e) => {
                 self.set_toast(format!("Error FFmpeg: {e}"));
@@ -270,6 +260,8 @@ impl OpenCamoApp {
             Arc::clone(&self.link_stats),
         ) {
             Ok(client) => {
+                // Pause all UDP/LAN discovery activity while streaming so zero background traffic touches the router!
+                self.lan_discovery.paused.store(true, Ordering::Relaxed);
                 client.send_command(CameraControlCommand {
                     width: Some(w),
                     height: Some(h),
@@ -281,10 +273,11 @@ impl OpenCamoApp {
                     ..Default::default()
                 });
                 self.client = Some(client);
-                self.set_toast("iPhone conectado en vivo");
+                self.set_toast("Conectado sin delay en Red Local");
             }
             Err(e) => {
                 self.decoder = None;
+                self.lan_discovery.paused.store(false, Ordering::Relaxed);
                 self.link_stats.write().status_message = format!("{e}");
                 self.set_toast(format!("{e}"));
             }
@@ -302,6 +295,7 @@ impl OpenCamoApp {
             t.stop();
         }
         self.test_mode_active = false;
+        self.lan_discovery.paused.store(false, Ordering::Relaxed);
     }
 
     fn set_test_mode(&mut self, enable: bool) {
@@ -314,33 +308,49 @@ impl OpenCamoApp {
                 ResolutionPreset::Hd720 => (1280, 720),
                 ResolutionPreset::Fhd1080 | ResolutionPreset::Uhd4k => (1920, 1080),
             };
-            self.test_gen = Some(TestPatternGenerator::start(w, h, self.target_fps));
+            self.test_gen = Some(TestPatternGenerator::start(
+                w,
+                h,
+                self.target_fps,
+                self.pipeline.frame_tx.clone(),
+                self.pipeline.recycle_rx.clone(),
+            ));
             self.test_mode_active = true;
             self.set_toast(format!("Señal de prueba activa ({w}×{h} @ {} FPS)", self.target_fps));
         }
     }
 
-    fn restart_decoder_for_format(&mut self) {
+    fn apply_format_change(&mut self) {
         let (w, h) = self.res_preset.dims();
-        self.send_cmd(CameraControlCommand {
-            width: Some(w),
-            height: Some(h),
-            fps: Some(self.target_fps),
-            codec: Some(self.target_codec),
-            bitrate_mbps: Some(self.target_bitrate_mbps.round() as u32),
-            hdr_10bit: Some(self.hdr_10bit),
-            request_keyframe: Some(true),
-            ..Default::default()
-        });
-
-        // Restart local FFmpeg scaler if resolution changed while connected
+        // If connected, rebuild decoder with exact new dimensions so FFmpeg rawvideo stride matches 1:1
         if self.client.is_some() {
-            // Reconnect decoder dimensions cleanly via keyframe request
-            if let Some(ref c) = self.client {
-                c.send_command(CameraControlCommand {
-                    request_keyframe: Some(true),
-                    ..Default::default()
-                });
+            self.send_cmd(CameraControlCommand {
+                width: Some(w),
+                height: Some(h),
+                fps: Some(self.target_fps),
+                codec: Some(self.target_codec),
+                bitrate_mbps: Some(self.target_bitrate_mbps.round() as u32),
+                hdr_10bit: Some(self.hdr_10bit),
+                request_keyframe: Some(true),
+                ..Default::default()
+            });
+            // Re-establish clean stream at new dimensions
+            let ip = self.manual_ip.trim().to_string();
+            let is_usb = self
+                .link_stats
+                .read()
+                .transport_label
+                .starts_with("USB");
+            if is_usb {
+                if let Some(dev) = self.usb_monitor.state.read().devices.first().cloned() {
+                    self.connect_target(ConnectionTarget::Usb {
+                        device_id: dev.device_id,
+                        serial: dev.serial_number,
+                        port: DEFAULT_TCP_PORT,
+                    });
+                }
+            } else {
+                self.connect_target(ConnectionTarget::Lan { addr: ip });
             }
         } else if self.test_mode_active {
             self.set_test_mode(true);
@@ -349,9 +359,10 @@ impl OpenCamoApp {
 
     fn set_obs_output(&mut self, enable: bool) {
         if !enable {
-            if let Some(obs) = self.obs_output.take() {
+            if let Some(obs) = self.pipeline.obs_output.lock().take() {
                 obs.stop();
             }
+            self.obs_enabled = false;
             self.set_toast("Salida SRT detenida");
             return;
         }
@@ -370,7 +381,8 @@ impl OpenCamoApp {
         ) {
             Ok(obs) => {
                 let url = obs.obs_url();
-                self.obs_output = Some(obs);
+                *self.pipeline.obs_output.lock() = Some(obs);
+                self.obs_enabled = true;
                 self.set_toast(format!("SRT activo: {url}"));
             }
             Err(e) => self.set_toast(format!("Error OBS SRT: {e}")),
@@ -379,57 +391,46 @@ impl OpenCamoApp {
 
     fn set_virtual_cam(&mut self, enable: bool) {
         if !enable {
-            self.virtual_cam = None;
+            *self.pipeline.virtual_cam.lock() = None;
+            self.vcam_enabled = false;
             self.set_toast("Webcam detenida");
             return;
         }
         match VirtualCamOutput::start() {
             Ok(vc) => {
-                self.virtual_cam = Some(vc);
+                *self.pipeline.virtual_cam.lock() = Some(vc);
+                self.vcam_enabled = true;
                 self.set_toast("Webcam 'OpenCamo Studio' activa");
             }
             Err(e) => self.set_toast(format!("Error Webcam: {e}")),
         }
     }
 
-    fn pull_and_process_frame(&mut self, ctx: &egui::Context) {
-        let maybe_frame = if let Some(ref dec) = self.decoder {
-            dec.latest_frame.read().clone()
-        } else if let Some(ref gen) = self.test_gen {
-            gen.latest_frame.read().clone()
-        } else {
-            None
-        };
-
-        let Some(frame) = maybe_frame else {
-            return;
-        };
-        if frame.seq == self.last_frame_seq {
-            return;
-        }
-        self.last_frame_seq = frame.seq;
-
-        let (out_w, out_h) = process_rgba_frame(
-            &frame.rgba,
-            frame.width,
-            frame.height,
-            &self.adjustments,
-            &mut self.processed_rgba,
-        );
-        self.processed_dims = (out_w, out_h);
-
-        if let Some(ref obs) = self.obs_output {
-            if obs.width == out_w && obs.height == out_h {
-                obs.push_rgba(&self.processed_rgba);
+    /// Uploads only when the background `VideoPipeline` worker has produced a new frame.
+    fn upload_ready_preview(&mut self, ctx: &egui::Context) {
+        let maybe_ready = {
+            let mut slot = self.pipeline.latest_ui.lock();
+            let taken = slot.take();
+            if taken.is_some() {
+                // Hand back our previous buffer so worker recycles its allocation!
+                *slot = self.ui_recycle_buf.take();
             }
-        }
-        if let Some(ref mut vcam) = self.virtual_cam {
-            vcam.push_rgba(out_w, out_h, &self.processed_rgba);
+            taken
+        };
+
+        let Some(ready) = maybe_ready else {
+            return;
+        };
+
+        if ready.width == 0 || ready.height == 0 || ready.rgba.is_empty() {
+            self.ui_recycle_buf = Some(ready);
+            return;
         }
 
+        self.processed_dims = (ready.width, ready.height);
         let color_img = ColorImage::from_rgba_unmultiplied(
-            [out_w as usize, out_h as usize],
-            &self.processed_rgba,
+            [ready.width as usize, ready.height as usize],
+            &ready.rgba,
         );
         match self.preview_texture.as_mut() {
             Some(tex) => tex.set(color_img, TextureOptions::LINEAR),
@@ -441,14 +442,7 @@ impl OpenCamoApp {
                 ));
             }
         }
-
-        self.frame_counter += 1;
-        let elapsed = self.fps_timer.elapsed().as_secs_f32();
-        if elapsed >= 1.0 {
-            self.ui_fps = self.frame_counter as f32 / elapsed;
-            self.frame_counter = 0;
-            self.fps_timer = Instant::now();
-        }
+        self.ui_recycle_buf = Some(ready);
     }
 }
 
@@ -458,12 +452,10 @@ impl eframe::App for OpenCamoApp {
             self.dwm_applied = true;
             apply_win11_native_titlebar();
         }
-        self.pull_and_process_frame(ctx);
+        self.upload_ready_preview(ctx);
 
-        if self.client.is_some() || self.test_mode_active {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if self.client.is_none() && !self.test_mode_active {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
 
         // Optional Clean Feed pop-out window
@@ -501,47 +493,16 @@ impl eframe::App for OpenCamoApp {
             if let Some(d) = self.decoder.take() {
                 d.stop();
             }
-        }
-
-        // Camo-style Zero-Touch Router LAN Auto-Connect (PC Ethernet <-> Router <-> iPhone Wi-Fi)
-        if self.auto_connect_lan
-            && self.client.is_none()
-            && !self.test_mode_active
-            && self.last_auto_attempt.elapsed() >= std::time::Duration::from_secs(3)
-        {
-            let found_lan = self
-                .wifi_discovery
-                .devices
-                .read()
-                .values()
-                .next()
-                .cloned();
-            let found_usb = self.usb_monitor.state.read().devices.first().cloned();
-
-            if let Some(d) = found_lan {
-                self.last_auto_attempt = Instant::now();
-                self.connect_mode = ConnectMode::Wifi;
-                self.manual_ip = d.ip.to_string();
-                self.connect_target(ConnectionTarget::Wifi {
-                    addr: format!("{}:{}", d.ip, d.port),
-                });
-            } else if let Some(u) = found_usb {
-                self.last_auto_attempt = Instant::now();
-                self.connect_mode = ConnectMode::Usb;
-                self.connect_target(ConnectionTarget::Usb {
-                    device_id: u.device_id,
-                    serial: u.serial_number,
-                    port: DEFAULT_TCP_PORT,
-                });
-            }
+            self.lan_discovery.paused.store(false, Ordering::Relaxed);
         }
         let tel = self.telemetry.read().clone();
+        let live_fps = *self.pipeline.processed_fps.read();
 
         // =====================================================================
-        // 1. TOP HEADER BAR (Matches `Shorts Studio 4K` header 1:1)
+        // 1. TOP HEADER BAR (Minimalist Shorts Studio 4K header)
         // =====================================================================
         egui::TopBottomPanel::top("minimal_top_header")
-            .exact_height(46.0)
+            .exact_height(44.0)
             .frame(
                 egui::Frame::NONE
                     .fill(WIN_BG)
@@ -557,18 +518,10 @@ impl eframe::App for OpenCamoApp {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("4K 60 FPS · Webcam Directa")
+                        RichText::new("LAN 100% Local · 0 Internet · Baja Latencia")
                             .size(11.5)
                             .color(WIN_TEXT_MUTED),
                     );
-                    ui.add_space(12.0);
-
-                    if header_pill_toggle(ui, &mut self.connect_mode, ConnectMode::Wifi, "Red Local (Router)") {
-                        self.persist_now();
-                    }
-                    if header_pill_toggle(ui, &mut self.connect_mode, ConnectMode::Usb, "Cable USB") {
-                        self.persist_now();
-                    }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let test_lbl = if self.test_mode_active {
@@ -585,7 +538,7 @@ impl eframe::App for OpenCamoApp {
                         }
 
                         ui.add_space(8.0);
-                        let vcam_ok = self.virtual_cam.is_some() && self.vcam_driver_installed;
+                        let vcam_ok = self.vcam_enabled && self.vcam_driver_installed;
                         status_dot_label(
                             ui,
                             if vcam_ok { "Webcam Activa" } else { "Webcam Off" },
@@ -606,10 +559,10 @@ impl eframe::App for OpenCamoApp {
             });
 
         // =====================================================================
-        // 2. SUB-HEADER CONNECTION BAR (Matches `[Abrir video] file.mp4 ... 1920x1080 · 60 FPS`)
+        // 2. UNIFIED LAN IP + USB CONNECTION BAR (Side-by-side, zero clutter!)
         // =====================================================================
         egui::TopBottomPanel::top("minimal_action_strip")
-            .exact_height(44.0)
+            .exact_height(46.0)
             .frame(
                 egui::Frame::NONE
                     .fill(WIN_BG)
@@ -618,119 +571,121 @@ impl eframe::App for OpenCamoApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    match self.connect_mode {
-                        ConnectMode::Usb => {
-                            let usb = self.usb_monitor.state.read().clone();
-                            if let Some(dev) = usb.devices.first() {
-                                if accent_button(ui, "Conectar USB", Vec2::new(112.0, 28.0)).clicked() {
-                                    self.connect_target(ConnectionTarget::Usb {
-                                        device_id: dev.device_id,
-                                        serial: dev.serial_number.clone(),
-                                        port: DEFAULT_TCP_PORT,
-                                    });
-                                }
-                                let short_s = &dev.serial_number[..dev.serial_number.len().min(12)];
-                                ui.label(
-                                    RichText::new(format!("iPhone detectado por cable ({short_s}…)"))
-                                        .size(12.0)
-                                        .color(WIN_TEXT_SEC),
-                                );
-                            } else if !usb.service_available {
-                                ui.label(
-                                    RichText::new("Driver USB Apple no activo · Instala iTunes/Dispositivos Apple o usa Wi-Fi LAN")
-                                        .size(12.0)
-                                        .color(WIN_WARN),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new("Conecta tu iPhone por cable USB y abre OpenCamo en el teléfono")
-                                        .size(12.0)
-                                        .color(WIN_TEXT_SEC),
-                                );
-                            }
+                    // --- A) Direct Offline LAN IP Section ---
+                    ui.label(
+                        RichText::new("IP LAN:")
+                            .font(FontId::new(12.0, semibold()))
+                            .color(WIN_TEXT_SEC),
+                    );
+                    let ip_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.manual_ip)
+                            .desired_width(132.0)
+                            .hint_text("192.168.1.177")
+                            .margin(Margin::symmetric(8, 5)),
+                    );
+                    let enter = ip_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    if accent_button(ui, "Conectar IP", Vec2::new(98.0, 28.0)).clicked() || enter {
+                        let ip = self.manual_ip.trim().to_string();
+                        self.connect_target(ConnectionTarget::Lan { addr: ip });
+                    }
+
+                    // One-shot manual LAN scan button (NEVER runs on a periodic timer!)
+                    let is_scanning = self.lan_discovery.scanning.load(Ordering::Relaxed);
+                    if !stats.connected {
+                        let scan_lbl = if is_scanning { "Buscando…" } else { "Buscar IP" };
+                        if flat_button(ui, scan_lbl, false).clicked() && !is_scanning {
+                            self.lan_discovery
+                                .trigger_one_shot_scan(Some(self.manual_ip.clone()));
                         }
-                        ConnectMode::Wifi => {
-                            let enter_pressed;
-                            if accent_button(ui, "Conectar LAN", Vec2::new(108.0, 28.0)).clicked() {
-                                let ip = self.manual_ip.trim().to_string();
-                                self.connect_target(ConnectionTarget::Wifi { addr: ip });
-                            }
 
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.manual_ip)
-                                    .desired_width(142.0)
-                                    .hint_text("Ej: 192.168.1.177")
-                                    .margin(Margin::symmetric(8, 5)),
-                            );
-                            enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if enter_pressed {
-                                let ip = self.manual_ip.trim().to_string();
-                                self.connect_target(ConnectionTarget::Wifi { addr: ip });
-                            }
-
-                            if flat_button(
-                                ui,
-                                if self.auto_connect_lan { "Auto-LAN: ON" } else { "Auto-LAN: OFF" },
-                                self.auto_connect_lan,
-                            )
-                            .clicked()
-                            {
-                                self.auto_connect_lan = !self.auto_connect_lan;
-                                self.persist_now();
-                            }
-
-                            // Auto-discovered Router LAN iPhones
-                            let found: Vec<_> = self.wifi_discovery.devices.read().values().cloned().collect();
-                            if found.is_empty() {
-                                ui.label(
-                                    RichText::new("Escaneando tu Router LAN (PC por cable ↔ Router ↔ iPhone)…")
-                                        .size(11.5)
-                                        .color(WIN_TEXT_MUTED),
-                                );
-                            } else {
-                                for d in &found {
-                                    let btn_lbl = format!("{} ({})", d.device_name, d.ip);
-                                    if flat_button(ui, &btn_lbl, false).clicked() {
-                                        self.manual_ip = d.ip.to_string();
-                                        self.connect_target(ConnectionTarget::Wifi {
-                                            addr: format!("{}:{}", d.ip, d.port),
-                                        });
-                                    }
-                                }
+                        // Discovered LAN chips (click to populate & connect!)
+                        let found: Vec<_> = self
+                            .lan_discovery
+                            .devices
+                            .read()
+                            .values()
+                            .cloned()
+                            .collect();
+                        for d in found.iter().take(2) {
+                            let chip = format!("{}", d.ip);
+                            if flat_button(ui, &chip, false).clicked() {
+                                self.manual_ip = d.ip.to_string();
+                                self.connect_target(ConnectionTarget::Lan {
+                                    addr: format!("{}:{}", d.ip, d.port),
+                                });
                             }
                         }
                     }
 
-                    // Right-side live metrics readout (`1920x1080 · 60 FPS · 28.4 Mbps`)
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("|").color(WIN_DIVIDER));
+                    ui.add_space(6.0);
+
+                    // --- B) Dedicated USB Cable Button (Always visible & tidy right beside LAN!) ---
+                    let usb = self.usb_monitor.state.read().clone();
+                    if let Some(dev) = usb.devices.first() {
+                        let usb_active = stats.connected && stats.transport_label.starts_with("USB");
+                        if flat_button(
+                            ui,
+                            if usb_active { "⚡ USB Conectado" } else { "⚡ Conectar USB" },
+                            usb_active,
+                        )
+                        .clicked()
+                        {
+                            self.connect_target(ConnectionTarget::Usb {
+                                device_id: dev.device_id,
+                                serial: dev.serial_number.clone(),
+                                port: DEFAULT_TCP_PORT,
+                            });
+                        }
+                    } else {
+                        ui.add_enabled_ui(false, |ui| {
+                            let _ = flat_button(ui, "USB sin cable", false);
+                        });
+                    }
+
+                    if stats.connected || self.test_mode_active {
+                        if flat_button(ui, "Desconectar", false).clicked() {
+                            self.disconnect_all();
+                        }
+                    }
+
+                    // --- C) Right-side Live Telemetry ---
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let summary = if stats.connected {
                             format!(
-                                "{}×{}  ·  {:.0} FPS  ·  {:.1} Mbps  ·  {:.0} ms  ·  Bat {:.0}%",
+                                "{}  ·  {}×{}  ·  {:.0} FPS  ·  {:.1} Mbps  ·  {:.0} ms",
+                                stats.transport_label,
                                 self.processed_dims.0,
                                 self.processed_dims.1,
-                                self.ui_fps,
+                                live_fps,
                                 stats.rx_mbps,
                                 stats.rtt_ms,
-                                tel.battery_level * 100.0
                             )
                         } else if self.test_mode_active {
                             format!(
-                                "{}×{}  ·  {:.0} FPS  ·  Señal de prueba",
-                                self.processed_dims.0, self.processed_dims.1, self.ui_fps
+                                "{}×{}  ·  {:.0} FPS  ·  Prueba",
+                                self.processed_dims.0, self.processed_dims.1, live_fps
                             )
                         } else {
-                            "Sin señal activa".to_string()
+                            "En espera".to_string()
                         };
-                        ui.label(RichText::new(summary).monospace().size(11.5).color(WIN_TEXT_SEC));
+                        ui.label(
+                            RichText::new(summary)
+                                .monospace()
+                                .size(11.5)
+                                .color(if stats.connected { WIN_OK } else { WIN_TEXT_SEC }),
+                        );
                     });
                 });
             });
 
         // =====================================================================
-        // 3. BOTTOM FOOTER BAR (Minimalist status + Disconnect button)
+        // 3. BOTTOM FOOTER BAR
         // =====================================================================
         egui::TopBottomPanel::bottom("minimal_footer")
-            .exact_height(30.0)
+            .exact_height(28.0)
             .frame(
                 egui::Frame::NONE
                     .fill(WIN_BG)
@@ -748,7 +703,10 @@ impl eframe::App for OpenCamoApp {
                     } else {
                         stats.status_message.as_str()
                     };
-                    let col = if msg.contains("Error") || msg.contains("No responde") || msg.contains("inválida") {
+                    let col = if msg.contains("Error")
+                        || msg.contains("Sin respuesta")
+                        || msg.contains("inválida")
+                    {
                         WIN_ERR
                     } else if stats.connected {
                         WIN_OK
@@ -757,20 +715,24 @@ impl eframe::App for OpenCamoApp {
                     };
                     ui.label(RichText::new(msg).size(11.5).color(col));
 
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if (self.client.is_some() || self.test_mode_active)
-                            && flat_button(ui, "Desconectar", false).clicked()
-                        {
-                            // Pause auto-connect when user manually disconnects
-                            self.auto_connect_lan = false;
-                            self.disconnect_all();
-                        }
-                    });
+                    if stats.connected {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "iPhone Bat {:.0}%{}",
+                                    tel.battery_level * 100.0,
+                                    if tel.battery_charging { " ⚡" } else { "" }
+                                ))
+                                .size(11.0)
+                                .color(WIN_TEXT_MUTED),
+                            );
+                        });
+                    }
                 });
             });
 
         // =====================================================================
-        // 4. RIGHT INSPECTOR PANEL (Flat `#1A1A1D` surface, 1px dividers, NO nested boxes!)
+        // 4. RIGHT INSPECTOR PANEL (Flat `#1A1A1D`, 1px lines, zero nested boxes)
         // =====================================================================
         egui::SidePanel::right("minimal_inspector")
             .default_width(344.0)
@@ -807,7 +769,7 @@ impl eframe::App for OpenCamoApp {
             });
 
         // =====================================================================
-        // 5. MAIN VIDEO STAGE (`#161618` frame + `#111113` canvas + inline bottom slider bar)
+        // 5. MAIN VIDEO STAGE
         // =====================================================================
         egui::CentralPanel::default()
             .frame(
@@ -816,7 +778,6 @@ impl eframe::App for OpenCamoApp {
                     .inner_margin(Margin::symmetric(16, 10)),
             )
             .show(ctx, |ui| {
-                // Top sub-toolbar above canvas (matches `Encuadre manual ... Layout ▾ [Guardar preset]`)
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Monitor en directo")
@@ -832,7 +793,7 @@ impl eframe::App for OpenCamoApp {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if flat_button(ui, "Guardar preset", false).clicked() {
                             self.persist_now();
-                            self.set_toast("Configuración e IP guardadas");
+                            self.set_toast("Ajustes e IP guardados");
                         }
 
                         egui::ComboBox::from_id_salt("top_preset_combo")
@@ -852,7 +813,6 @@ impl eframe::App for OpenCamoApp {
                                         .clicked()
                                     {
                                         self.active_preset_name = name.to_string();
-                                        // Preserve current framing when changing color preset
                                         let (z, px, py, rot, fh, fv) = (
                                             self.adjustments.zoom,
                                             self.adjustments.pan_x,
@@ -868,6 +828,7 @@ impl eframe::App for OpenCamoApp {
                                         self.adjustments.rotation = rot;
                                         self.adjustments.flip_h = fh;
                                         self.adjustments.flip_v = fv;
+                                        self.sync_adjustments_to_worker();
                                     }
                                 }
                             });
@@ -876,7 +837,6 @@ impl eframe::App for OpenCamoApp {
 
                 ui.add_space(6.0);
 
-                // Video Canvas
                 let full_rect = ui.available_rect_before_wrap();
                 let bottom_controls_h = 34.0;
                 let canvas_rect = Rect::from_min_max(
@@ -915,20 +875,19 @@ impl eframe::App for OpenCamoApp {
                     ui.painter().text(
                         c - Vec2::new(0.0, 10.0),
                         egui::Align2::CENTER_CENTER,
-                        "Sin señal de cámara",
+                        "Sin señal activa",
                         FontId::new(15.0, semibold()),
                         WIN_TEXT_SEC,
                     );
                     ui.painter().text(
                         c + Vec2::new(0.0, 12.0),
                         egui::Align2::CENTER_CENTER,
-                        "Conecta arriba por Cable USB o escribe solo la IP de tu iPhone (ej: 192.168.1.177)",
+                        "Escribe arriba la IP LAN de tu iPhone y pulsa 'Conectar IP', o usa '⚡ Conectar USB'",
                         FontId::proportional(12.0),
                         WIN_TEXT_MUTED,
                     );
                 }
 
-                // Bottom Inline Zoom & Framing Strip (matches `Tamaño cámara ---●--- ... [Centrar]`)
                 let strip_rect = Rect::from_min_max(
                     egui::pos2(full_rect.min.x, canvas_rect.max.y + 8.0),
                     full_rect.max,
@@ -936,9 +895,10 @@ impl eframe::App for OpenCamoApp {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(strip_rect), |ui| {
                     ui.horizontal_centered(|ui| {
                         let z_str = format!("{:.2}x", self.adjustments.zoom);
+                        let mut z_changed = false;
                         ui.scope(|ui| {
                             ui.set_max_width((ui.available_width() - 290.0).max(180.0));
-                            inline_slider(
+                            z_changed = inline_slider(
                                 ui,
                                 "Zoom cámara",
                                 &z_str,
@@ -947,6 +907,9 @@ impl eframe::App for OpenCamoApp {
                                 false,
                             );
                         });
+                        if z_changed {
+                            self.sync_adjustments_to_worker();
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             if flat_button(ui, "Centrar", false).clicked() {
@@ -954,6 +917,7 @@ impl eframe::App for OpenCamoApp {
                                 self.adjustments.pan_x = 0.0;
                                 self.adjustments.pan_y = 0.0;
                                 self.adjustments.rotation = Rotation::Deg0;
+                                self.sync_adjustments_to_worker();
                             }
                             if flat_button(
                                 ui,
@@ -968,9 +932,11 @@ impl eframe::App for OpenCamoApp {
                                     Rotation::Deg180 => Rotation::Deg270,
                                     Rotation::Deg270 => Rotation::Deg0,
                                 };
+                                self.sync_adjustments_to_worker();
                             }
                             if flat_button(ui, "Espejo", self.adjustments.flip_h).clicked() {
                                 self.adjustments.flip_h = !self.adjustments.flip_h;
+                                self.sync_adjustments_to_worker();
                             }
                             if flat_button(ui, "Grid 3×3", self.show_rule_of_thirds).clicked() {
                                 self.show_rule_of_thirds = !self.show_rule_of_thirds;
@@ -1019,16 +985,16 @@ impl OpenCamoApp {
         fmt_changed |= segmented_tabs(
             ui,
             &mut self.target_codec,
-            &[(VideoCodec::H264, "H.264 (Rápido)"), (VideoCodec::Hevc, "HEVC (4K)")],
+            &[(VideoCodec::H264, "H.264 (0 Delay)"), (VideoCodec::Hevc, "HEVC (4K)")],
         );
 
         let br_t = format!("{:.0} Mbps", self.target_bitrate_mbps);
         if inline_slider(
             ui,
-            "Bitrate",
+            "Bitrate LAN",
             &br_t,
             &mut self.target_bitrate_mbps,
-            6.0..=80.0,
+            4.0..=60.0,
             false,
         ) {
             self.send_cmd(CameraControlCommand {
@@ -1057,7 +1023,7 @@ impl OpenCamoApp {
             fmt_changed = true;
         }
         if fmt_changed {
-            self.restart_decoder_for_format();
+            self.apply_format_change();
         }
 
         divider_h(ui);
@@ -1121,13 +1087,12 @@ impl OpenCamoApp {
 
         divider_h(ui);
 
-        // Bottom signature action stack (matches Shorts Studio 4K bottom buttons!)
         let full_w = ui.available_width();
         if self.client.is_some()
             && ui
                 .add_sized(
                     [full_w, 32.0],
-                    egui::Button::new(RichText::new("Forzar Keyframe HD").color(WIN_TEXT))
+                    egui::Button::new(RichText::new("Refrescar Keyframe").color(WIN_TEXT))
                         .fill(WIN_CONTROL)
                         .stroke(Stroke::new(1.0_f32, WIN_BORDER))
                         .corner_radius(CornerRadius::same(6)),
@@ -1138,12 +1103,12 @@ impl OpenCamoApp {
                 request_keyframe: Some(true),
                 ..Default::default()
             });
-            self.set_toast("Keyframe IDR solicitado");
+            self.set_toast("Keyframe solicitado");
         }
 
         let webcam_btn_txt = if !self.vcam_driver_installed {
             "Instalar Webcam 'OpenCamo Studio'"
-        } else if self.virtual_cam.is_some() {
+        } else if self.vcam_enabled {
             "Webcam 'OpenCamo Studio' Activa ✓"
         } else {
             "Activar Webcam 'OpenCamo Studio'"
@@ -1156,8 +1121,7 @@ impl OpenCamoApp {
                     self.set_virtual_cam(true);
                 }
             } else {
-                let on = self.virtual_cam.is_some();
-                self.set_virtual_cam(!on);
+                self.set_virtual_cam(!self.vcam_enabled);
             }
         }
     }
@@ -1293,51 +1257,59 @@ impl OpenCamoApp {
     fn render_color_output_inspector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         section_title(ui, "Color y encuadre (PC)");
 
+        let mut changed = false;
         let px = format!("{:+.2}", self.adjustments.pan_x);
-        inline_slider(ui, "Pan X", &px, &mut self.adjustments.pan_x, -1.0..=1.0, false);
+        changed |= inline_slider(ui, "Pan X", &px, &mut self.adjustments.pan_x, -1.0..=1.0, false);
         let py = format!("{:+.2}", self.adjustments.pan_y);
-        inline_slider(ui, "Pan Y", &py, &mut self.adjustments.pan_y, -1.0..=1.0, false);
+        changed |= inline_slider(ui, "Pan Y", &py, &mut self.adjustments.pan_y, -1.0..=1.0, false);
 
         let ex = format!("{:+.2}", self.adjustments.exposure);
-        inline_slider(ui, "Exposición", &ex, &mut self.adjustments.exposure, -1.0..=1.0, false);
+        changed |= inline_slider(ui, "Exposición", &ex, &mut self.adjustments.exposure, -1.0..=1.0, false);
         let co = format!("{:.2}", self.adjustments.contrast);
-        inline_slider(ui, "Contraste", &co, &mut self.adjustments.contrast, 0.5..=2.0, false);
+        changed |= inline_slider(ui, "Contraste", &co, &mut self.adjustments.contrast, 0.5..=2.0, false);
         let sa = format!("{:.2}", self.adjustments.saturation);
-        inline_slider(ui, "Saturación", &sa, &mut self.adjustments.saturation, 0.0..=2.0, false);
+        changed |= inline_slider(ui, "Saturación", &sa, &mut self.adjustments.saturation, 0.0..=2.0, false);
         let te = format!("{:+.2}", self.adjustments.temperature);
-        inline_slider(ui, "Calidez", &te, &mut self.adjustments.temperature, -1.0..=1.0, false);
+        changed |= inline_slider(ui, "Calidez", &te, &mut self.adjustments.temperature, -1.0..=1.0, false);
         let ti = format!("{:+.2}", self.adjustments.tint);
-        inline_slider(ui, "Tinte", &ti, &mut self.adjustments.tint, -1.0..=1.0, false);
+        changed |= inline_slider(ui, "Tinte", &ti, &mut self.adjustments.tint, -1.0..=1.0, false);
         let ga = format!("{:.2}", self.adjustments.gamma);
-        inline_slider(ui, "Gamma", &ga, &mut self.adjustments.gamma, 0.5..=2.0, false);
+        changed |= inline_slider(ui, "Gamma", &ga, &mut self.adjustments.gamma, 0.5..=2.0, false);
         let vi = format!("{:.0}%", self.adjustments.vignette * 100.0);
-        inline_slider(ui, "Viñeta", &vi, &mut self.adjustments.vignette, 0.0..=1.0, false);
+        changed |= inline_slider(ui, "Viñeta", &vi, &mut self.adjustments.vignette, 0.0..=1.0, false);
+
+        if changed {
+            self.sync_adjustments_to_worker();
+        }
 
         if flat_button(ui, "Restablecer color", false).clicked() {
             self.adjustments = ImageAdjustments::default();
             self.active_preset_name = "Natural (Defecto)".to_string();
+            self.sync_adjustments_to_worker();
         }
 
         divider_h(ui);
         section_title(ui, "Salidas de estudio");
 
-        let mut vc_on = self.virtual_cam.is_some();
-        let vc_sub = match &self.virtual_cam {
-            Some(vc) => format!("Visible como 'OpenCamo Studio' ({} frames)", vc.frames_sent),
-            None => "OBS, Discord, Zoom, Chrome".to_string(),
+        let mut vc_on = self.vcam_enabled;
+        let sent = self.pipeline.vcam_frames.load(Ordering::Relaxed);
+        let vc_sub = if self.vcam_enabled {
+            format!("Visible como 'OpenCamo Studio' ({sent} frames)")
+        } else {
+            "OBS, Discord, Zoom, Chrome".to_string()
         };
         if minimal_toggle_row(ui, "Webcam 'OpenCamo Studio'", Some(&vc_sub), &mut vc_on) {
             self.set_virtual_cam(vc_on);
         }
         if self.vcam_driver_installed && flat_button(ui, "Desinstalar driver webcam", false).clicked()
         {
-            self.virtual_cam = None;
+            self.set_virtual_cam(false);
             if uninstall_opencamo_webcam_driver().is_ok() {
                 self.vcam_driver_installed = false;
             }
         }
 
-        let mut srt_on = self.obs_output.is_some();
+        let mut srt_on = self.obs_enabled;
         if minimal_toggle_row(ui, "Stream SRT directo a OBS", None, &mut srt_on) {
             self.set_obs_output(srt_on);
         }

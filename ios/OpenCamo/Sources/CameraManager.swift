@@ -21,7 +21,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     @Published var resolutionLabel: String = "1920x1080"
     @Published var fps: Int = 60
     @Published var actualFps: Float = 0.0
-    @Published var bitrateMbps: Int = 30
+    @Published var bitrateMbps: Int = 14
     @Published var codec: VideoCodecType = .h264
     @Published var hdr10Bit: Bool = false
     @Published var dimScreen: Bool = false
@@ -33,7 +33,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private var targetWidth: Int = 1920
     private var targetHeight: Int = 1080
     private var targetFps: Int = 60
-    private var targetBitrateMbps: Int = 30
+    private var targetBitrateMbps: Int = 14
     private var targetCodec: VideoCodecType = .h264
     private var targetHdr10Bit: Bool = false
     private var currentZoom: Float = 1.0
@@ -574,7 +574,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         }
     }
 
-    func buildTelemetry() -> DeviceTelemetry {
+    func buildTelemetry(includeLenses: Bool = true) -> DeviceTelemetry {
         let thermalStr: String
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: thermalStr = "nominal"
@@ -616,7 +616,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
             stabilization: stabilization,
             orientation: orientation,
             dim_screen: dimScreen,
-            lenses: availableLenses
+            lenses: includeLenses ? availableLenses : []
         )
     }
 

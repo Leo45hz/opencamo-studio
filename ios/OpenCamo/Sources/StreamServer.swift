@@ -71,11 +71,11 @@ final class StreamServer: ObservableObject {
     private let usbSendQueue = DispatchQueue(label: "io.opencamo.usb.send", qos: .userInteractive)
     private let usbReadQueue = DispatchQueue(label: "io.opencamo.usb.read", qos: .userInteractive)
 
-    // Shared transport state & backpressure
+    // Shared transport state & strict 1-frame backpressure (zero latency buildup!)
     private let stateLock = NSLock()
     private var nwReady = false
     private var inFlightFrames = 0
-    private let maxInFlightFrames = 2
+    private let maxInFlightFrames = 1
     private var isRunning = false
 
     private var txBytesWindow = 0
@@ -209,7 +209,7 @@ final class StreamServer: ObservableObject {
                     self.clientEndpointDescription = isLoop ? "Conectado por Cable USB" : "Conectado · Wi-Fi PC"
                 }
                 self.cameraManager?.encoder.requestKeyframe()
-                self.sendTelemetryNow()
+                self.sendTelemetryNow(includeLenses: true)
                 self.nwReceiveLoop(conn)
 
             case .failed, .cancelled:
@@ -307,7 +307,7 @@ final class StreamServer: ObservableObject {
             var yes: Int32 = 1
             Darwin.setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
             Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-            var sndBuf: Int32 = 4 * 1024 * 1024
+            var sndBuf: Int32 = 384 * 1024
             Darwin.setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
 
             // Switch active client to this USB connection
@@ -328,7 +328,7 @@ final class StreamServer: ObservableObject {
             }
 
             cameraManager?.encoder.requestKeyframe()
-            sendTelemetryNow()
+            sendTelemetryNow(includeLenses: true)
 
             usbReadQueue.async { [weak self] in
                 self?.usbClientReadLoop(fd: cfd)
@@ -482,18 +482,18 @@ final class StreamServer: ObservableObject {
         }
     }
 
-    // MARK: - Telemetry & UDP Discovery (Port 54322)
+    // MARK: - Telemetry (Lightweight 5s delta, full lenses only on connect!) & UDP Discovery
     private func startTelemetryLoop() {
         let timer = DispatchSource.makeTimerSource(queue: nwQueue)
-        timer.schedule(deadline: .now() + 1.0, repeating: 1.5)
+        timer.schedule(deadline: .now() + 3.0, repeating: 5.0)
         timer.setEventHandler { [weak self] in
-            self?.sendTelemetryNow()
+            self?.sendTelemetryNow(includeLenses: false)
         }
         timer.resume()
         telemetryTimer = timer
     }
 
-    private func sendTelemetryNow() {
+    private func sendTelemetryNow(includeLenses: Bool) {
         guard let cam = cameraManager else { return }
         stateLock.lock()
         let useNw = nwReady
@@ -501,7 +501,7 @@ final class StreamServer: ObservableObject {
         stateLock.unlock()
         if !useNw && ufd < 0 { return }
 
-        let tel = cam.buildTelemetry()
+        let tel = cam.buildTelemetry(includeLenses: includeLenses)
         guard let json = try? JSONEncoder().encode(tel) else { return }
         let pkt = OpenCamoProtocol.encodePacket(type: .telemetry, payload: json)
 
@@ -537,6 +537,15 @@ final class StreamServer: ObservableObject {
 
     private func sendBeacon() {
         guard udpSocket >= 0 else { return }
+        // CRITICAL: Never emit 255.255.255.255 broadcast or query getifaddrs while actively streaming!
+        // 802.11 broadcast frames force Wi-Fi radios down to 1-6 Mbps legacy rates, causing periodic stutters.
+        stateLock.lock()
+        let busyStreaming = nwReady || (activeUsbFd >= 0)
+        stateLock.unlock()
+        if busyStreaming {
+            return
+        }
+
         updateLocalIP()
         let beacon = DiscoveryBeacon(
             app: "OpenCamo",
