@@ -165,7 +165,16 @@ impl VideoDecoder {
                     }
 
                     if let Some((_, ref mut stdin, _)) = child_opt {
-                        if stdin.write_all(&pkt.annex_b).is_err() || stdin.flush().is_err() {
+                        // Append Access Unit Delimiter (AUD) NAL unit after every packet so FFmpeg's
+                        // Annex-B parser flushes this frame to the GPU immediately (0-frame parser lag!)
+                        let aud: &[u8] = match current_codec {
+                            VideoCodec::H264 => &[0x00, 0x00, 0x00, 0x01, 0x09, 0xF0],
+                            VideoCodec::Hevc => &[0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50],
+                        };
+                        let write_ok = stdin.write_all(&pkt.annex_b).is_ok()
+                            && stdin.write_all(aud).is_ok()
+                            && stdin.flush().is_ok();
+                        if !write_ok {
                             if let Some((mut old_child, old_stdin, old_stop)) = child_opt.take() {
                                 old_stop.store(true, Ordering::Relaxed);
                                 drop(old_stdin);
@@ -230,15 +239,18 @@ fn spawn_ffmpeg_decoder(
 
     match hwaccel {
         HwAccelMode::Auto => {
-            cmd.args(["-hwaccel", "auto"]);
+            cmd.args(["-threads", "1", "-hwaccel", "auto"]);
         }
         HwAccelMode::Cuda => {
-            cmd.args(["-hwaccel", "cuda"]);
+            cmd.args(["-threads", "1", "-hwaccel", "cuda"]);
         }
         HwAccelMode::D3d11va => {
-            cmd.args(["-hwaccel", "d3d11va"]);
+            cmd.args(["-threads", "1", "-hwaccel", "d3d11va"]);
         }
-        HwAccelMode::Cpu => {}
+        HwAccelMode::Cpu => {
+            // Slice threading avoids 8-16 frame buffering lag of frame-level multithreading!
+            cmd.args(["-thread_type", "slice", "-threads", "4"]);
+        }
     }
 
     cmd.args(["-f", codec.ffmpeg_format(), "-i", "pipe:0"]);

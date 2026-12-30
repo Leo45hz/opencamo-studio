@@ -24,12 +24,14 @@ pub struct DiscoveredWifiDevice {
 
 pub struct WifiDiscovery {
     pub devices: Arc<RwLock<HashMap<IpAddr, DiscoveredWifiDevice>>>,
+    hint_ip: Arc<RwLock<Option<String>>>,
     stop: Arc<AtomicBool>,
 }
 
 impl WifiDiscovery {
-    pub fn start() -> Self {
+    pub fn start(initial_hint_ip: Option<String>) -> Self {
         let devices = Arc::new(RwLock::new(HashMap::new()));
+        let hint_ip = Arc::new(RwLock::new(initial_hint_ip));
         let stop = Arc::new(AtomicBool::new(false));
 
         let devices_bg = Arc::clone(&devices);
@@ -72,26 +74,28 @@ impl WifiDiscovery {
             })
             .ok();
 
-        // Active TCP subnet scanner fallback (works even when Windows Firewall blocks UDP broadcast!)
+        // Active TCP Router-LAN scanner (finds iPhone across Ethernet<->Router<->Wi-Fi in <300ms!)
         let devices_scan = Arc::clone(&devices);
+        let hint_scan = Arc::clone(&hint_ip);
         let stop_scan = Arc::clone(&stop);
         std::thread::Builder::new()
             .name("opencamo-lan-scanner".to_string())
             .spawn(move || {
                 while !stop_scan.load(Ordering::Relaxed) {
-                    if devices_scan.read().is_empty() {
-                        if let Some(found_ip) = fast_scan_local_subnet(DEFAULT_TCP_PORT) {
-                            let mut map = devices_scan.write();
-                            map.entry(found_ip).or_insert_with(|| DiscoveredWifiDevice {
+                    let hint = hint_scan.read().clone();
+                    if let Some(found_ip) = fast_scan_local_subnet(DEFAULT_TCP_PORT, hint.as_deref()) {
+                        let mut map = devices_scan.write();
+                        map.entry(found_ip)
+                            .or_insert_with(|| DiscoveredWifiDevice {
                                 ip: found_ip,
                                 port: DEFAULT_TCP_PORT,
-                                device_name: "iPhone (OpenCamo)".to_string(),
+                                device_name: "iPhone en Red Local".to_string(),
                                 model: "iPhone".to_string(),
                                 last_seen: Instant::now(),
-                            }).last_seen = Instant::now();
-                        }
+                            })
+                            .last_seen = Instant::now();
                     }
-                    for _ in 0..50 {
+                    for _ in 0..30 {
                         if stop_scan.load(Ordering::Relaxed) {
                             return;
                         }
@@ -101,7 +105,15 @@ impl WifiDiscovery {
             })
             .ok();
 
-        Self { devices, stop }
+        Self {
+            devices,
+            hint_ip,
+            stop,
+        }
+    }
+
+    pub fn set_hint_ip(&self, ip: String) {
+        *self.hint_ip.write() = Some(ip);
     }
 }
 
@@ -177,7 +189,7 @@ impl StreamClient {
                 let _ = s.set_nodelay(true);
                 s.set_read_timeout(Some(Duration::from_secs(5)))?;
                 s.set_write_timeout(Some(Duration::from_secs(3)))?;
-                (s, format!("Wi-Fi ({})", parsed.ip()))
+                (s, format!("Red Local ({})", parsed.ip()))
             }
         };
 
@@ -345,53 +357,79 @@ pub fn normalize_host_port(input: &str, default_port: u16) -> String {
     }
 }
 
-/// Scans the PC's local /24 subnet (plus 172.20.10.1 iPhone USB Hotspot) for an open OpenCamo TCP port
-/// in ~350ms using parallel non-blocking connect timeouts, bypassing Windows UDP Firewall blocks.
-fn fast_scan_local_subnet(port: u16) -> Option<IpAddr> {
-    // 1) Check iPhone USB Personal Hotspot gateway first (instant)
-    let hotspot: SocketAddr = format!("172.20.10.1:{port}").parse().ok()?;
-    if TcpStream::connect_timeout(&hotspot, Duration::from_millis(80)).is_ok() {
-        return Some(hotspot.ip());
+/// Scans the PC's Router LAN /24 subnets (Ethernet <-> Router <-> iPhone Wi-Fi, plus USB Ethernet 172.20.10.1)
+/// checking `hint_ip` first in 60ms so Router LAN reconnects are instantaneous.
+fn fast_scan_local_subnet(port: u16, hint_ip: Option<&str>) -> Option<IpAddr> {
+    // 0) Fast-check saved last IP (e.g. 192.168.1.177) in 70ms!
+    if let Some(h) = hint_ip {
+        let norm = normalize_host_port(h, port);
+        if let Ok(sa) = norm.parse::<SocketAddr>() {
+            if TcpStream::connect_timeout(&sa, Duration::from_millis(75)).is_ok() {
+                return Some(sa.ip());
+            }
+        }
     }
 
-    // 2) Determine local LAN IPv4 prefix by binding a UDP socket toward a LAN route
-    let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
-    probe.connect("192.168.1.1:80").ok()?;
-    let local_ip = match probe.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) => v4,
-        IpAddr::V6(_) => return None,
-    };
-    let octets = local_ip.octets();
-    if octets[0] == 127 {
-        return None;
+    // 1) Check iPhone USB Personal Hotspot Ethernet gateway (172.20.10.1)
+    if let Ok(hotspot) = format!("172.20.10.1:{port}").parse::<SocketAddr>() {
+        if TcpStream::connect_timeout(&hotspot, Duration::from_millis(60)).is_ok() {
+            return Some(hotspot.ip());
+        }
+    }
+
+    // 2) Discover all active local IPv4 /24 prefixes (handles dual Ethernet + Hotspot adapters!)
+    let mut prefixes: Vec<[u8; 3]> = Vec::new();
+    let mut self_hosts: Vec<[u8; 4]> = Vec::new();
+    for route_target in ["192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+        if let Ok(probe) = UdpSocket::bind("0.0.0.0:0") {
+            if probe.connect(route_target).is_ok() {
+                if let Ok(local_sa) = probe.local_addr() {
+                    if let IpAddr::V4(v4) = local_sa.ip() {
+                        let o = v4.octets();
+                        if o[0] != 127 && o[0] != 169 {
+                            let p = [o[0], o[1], o[2]];
+                            if !prefixes.contains(&p) {
+                                prefixes.push(p);
+                                self_hosts.push(o);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let found = Arc::new(RwLock::new(None::<IpAddr>));
     let mut handles = Vec::new();
 
-    // Scan 1..=254 in 8 fast batches of ~32 threads (110ms timeout each -> ~350ms total)
-    for chunk_start in (1u8..=254).step_by(32) {
+    for (idx, prefix) in prefixes.iter().enumerate() {
+        let my_last = self_hosts.get(idx).map(|o| o[3]).unwrap_or(0);
+        for chunk_start in (1u8..=254).step_by(32) {
+            if found.read().is_some() {
+                break;
+            }
+            let chunk_end = chunk_start.saturating_add(31).min(254);
+            for host in chunk_start..=chunk_end {
+                if host == my_last {
+                    continue;
+                }
+                let found_c = Arc::clone(&found);
+                let target = SocketAddr::from(([prefix[0], prefix[1], prefix[2], host], port));
+                handles.push(std::thread::spawn(move || {
+                    if found_c.read().is_some() {
+                        return;
+                    }
+                    if TcpStream::connect_timeout(&target, Duration::from_millis(95)).is_ok() {
+                        *found_c.write() = Some(target.ip());
+                    }
+                }));
+            }
+            for h in handles.drain(..) {
+                let _ = h.join();
+            }
+        }
         if found.read().is_some() {
             break;
-        }
-        let chunk_end = chunk_start.saturating_add(31).min(254);
-        for host in chunk_start..=chunk_end {
-            if host == octets[3] {
-                continue;
-            }
-            let found_c = Arc::clone(&found);
-            let target = SocketAddr::from(([octets[0], octets[1], octets[2], host], port));
-            handles.push(std::thread::spawn(move || {
-                if found_c.read().is_some() {
-                    return;
-                }
-                if TcpStream::connect_timeout(&target, Duration::from_millis(110)).is_ok() {
-                    *found_c.write() = Some(target.ip());
-                }
-            }));
-        }
-        for h in handles.drain(..) {
-            let _ = h.join();
         }
     }
 

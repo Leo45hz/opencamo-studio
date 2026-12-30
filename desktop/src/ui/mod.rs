@@ -64,7 +64,13 @@ impl ResolutionPreset {
 struct PersistedConfig {
     last_ip: String,
     connect_mode: ConnectMode,
+    #[serde(default = "default_true")]
+    auto_connect_lan: bool,
     adjustments: ImageAdjustments,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for PersistedConfig {
@@ -72,6 +78,7 @@ impl Default for PersistedConfig {
         Self {
             last_ip: "192.168.1.177".to_string(),
             connect_mode: ConnectMode::Wifi,
+            auto_connect_lan: true,
             adjustments: ImageAdjustments::default(),
         }
     }
@@ -81,6 +88,8 @@ pub struct OpenCamoApp {
     usb_monitor: UsbMonitor,
     wifi_discovery: WifiDiscovery,
     connect_mode: ConnectMode,
+    auto_connect_lan: bool,
+    last_auto_attempt: Instant,
     manual_ip: String,
     client: Option<StreamClient>,
     telemetry: Arc<RwLock<DeviceTelemetry>>,
@@ -156,8 +165,10 @@ impl OpenCamoApp {
 
         Self {
             usb_monitor: UsbMonitor::start(),
-            wifi_discovery: WifiDiscovery::start(),
+            wifi_discovery: WifiDiscovery::start(Some(cfg.last_ip.clone())),
             connect_mode: cfg.connect_mode,
+            auto_connect_lan: cfg.auto_connect_lan,
+            last_auto_attempt: Instant::now() - std::time::Duration::from_secs(10),
             manual_ip: cfg.last_ip,
             client: None,
             telemetry: Arc::new(RwLock::new(DeviceTelemetry::default())),
@@ -177,7 +188,8 @@ impl OpenCamoApp {
             res_preset: ResolutionPreset::Fhd1080,
             target_fps: 60,
             target_codec: VideoCodec::H264,
-            target_bitrate_mbps: 30.0,
+            // 16 Mbps is the sweet spot for zero-lag Router LAN (PC Ethernet <-> Router <-> iPhone 5GHz Wi-Fi)
+            target_bitrate_mbps: 16.0,
             hdr_10bit: false,
             iphone_zoom: 1.0,
             focus_mode: "auto".to_string(),
@@ -216,9 +228,11 @@ impl OpenCamoApp {
     }
 
     fn persist_now(&self) {
+        self.wifi_discovery.set_hint_ip(self.manual_ip.trim().to_string());
         let _ = save_config(&PersistedConfig {
             last_ip: self.manual_ip.trim().to_string(),
             connect_mode: self.connect_mode,
+            auto_connect_lan: self.auto_connect_lan,
             adjustments: self.adjustments.clone(),
         });
     }
@@ -238,7 +252,8 @@ impl OpenCamoApp {
         self.persist_now();
 
         let (w, h) = self.res_preset.dims();
-        let (video_tx, video_rx) = bounded(8);
+        // Ultra-tight 2-frame queue prevents RAM buffering lag over Router LAN!
+        let (video_tx, video_rx) = bounded(2);
 
         match VideoDecoder::start(self.target_codec, w, h, self.hwaccel, video_rx, None) {
             Ok(dec) => self.decoder = Some(dec),
@@ -487,6 +502,39 @@ impl eframe::App for OpenCamoApp {
                 d.stop();
             }
         }
+
+        // Camo-style Zero-Touch Router LAN Auto-Connect (PC Ethernet <-> Router <-> iPhone Wi-Fi)
+        if self.auto_connect_lan
+            && self.client.is_none()
+            && !self.test_mode_active
+            && self.last_auto_attempt.elapsed() >= std::time::Duration::from_secs(3)
+        {
+            let found_lan = self
+                .wifi_discovery
+                .devices
+                .read()
+                .values()
+                .next()
+                .cloned();
+            let found_usb = self.usb_monitor.state.read().devices.first().cloned();
+
+            if let Some(d) = found_lan {
+                self.last_auto_attempt = Instant::now();
+                self.connect_mode = ConnectMode::Wifi;
+                self.manual_ip = d.ip.to_string();
+                self.connect_target(ConnectionTarget::Wifi {
+                    addr: format!("{}:{}", d.ip, d.port),
+                });
+            } else if let Some(u) = found_usb {
+                self.last_auto_attempt = Instant::now();
+                self.connect_mode = ConnectMode::Usb;
+                self.connect_target(ConnectionTarget::Usb {
+                    device_id: u.device_id,
+                    serial: u.serial_number,
+                    port: DEFAULT_TCP_PORT,
+                });
+            }
+        }
         let tel = self.telemetry.read().clone();
 
         // =====================================================================
@@ -515,10 +563,10 @@ impl eframe::App for OpenCamoApp {
                     );
                     ui.add_space(12.0);
 
-                    if header_pill_toggle(ui, &mut self.connect_mode, ConnectMode::Usb, "Cable USB") {
+                    if header_pill_toggle(ui, &mut self.connect_mode, ConnectMode::Wifi, "Red Local (Router)") {
                         self.persist_now();
                     }
-                    if header_pill_toggle(ui, &mut self.connect_mode, ConnectMode::Wifi, "Wi-Fi LAN") {
+                    if header_pill_toggle(ui, &mut self.connect_mode, ConnectMode::Usb, "Cable USB") {
                         self.persist_now();
                     }
 
@@ -603,14 +651,14 @@ impl eframe::App for OpenCamoApp {
                         }
                         ConnectMode::Wifi => {
                             let enter_pressed;
-                            if accent_button(ui, "Conectar Wi-Fi", Vec2::new(114.0, 28.0)).clicked() {
+                            if accent_button(ui, "Conectar LAN", Vec2::new(108.0, 28.0)).clicked() {
                                 let ip = self.manual_ip.trim().to_string();
                                 self.connect_target(ConnectionTarget::Wifi { addr: ip });
                             }
 
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.manual_ip)
-                                    .desired_width(155.0)
+                                    .desired_width(142.0)
                                     .hint_text("Ej: 192.168.1.177")
                                     .margin(Margin::symmetric(8, 5)),
                             );
@@ -620,17 +668,28 @@ impl eframe::App for OpenCamoApp {
                                 self.connect_target(ConnectionTarget::Wifi { addr: ip });
                             }
 
-                            // Auto-discovered LAN iPhones (via UDP beacon OR 350ms TCP subnet auto-scanner!)
+                            if flat_button(
+                                ui,
+                                if self.auto_connect_lan { "Auto-LAN: ON" } else { "Auto-LAN: OFF" },
+                                self.auto_connect_lan,
+                            )
+                            .clicked()
+                            {
+                                self.auto_connect_lan = !self.auto_connect_lan;
+                                self.persist_now();
+                            }
+
+                            // Auto-discovered Router LAN iPhones
                             let found: Vec<_> = self.wifi_discovery.devices.read().values().cloned().collect();
                             if found.is_empty() {
                                 ui.label(
-                                    RichText::new("Escribe solo la IP del iPhone (sin puerto) o espera autodetección…")
+                                    RichText::new("Escaneando tu Router LAN (PC por cable ↔ Router ↔ iPhone)…")
                                         .size(11.5)
                                         .color(WIN_TEXT_MUTED),
                                 );
                             } else {
                                 for d in &found {
-                                    let btn_lbl = format!("📱 {} ({})", d.device_name, d.ip);
+                                    let btn_lbl = format!("{} ({})", d.device_name, d.ip);
                                     if flat_button(ui, &btn_lbl, false).clicked() {
                                         self.manual_ip = d.ip.to_string();
                                         self.connect_target(ConnectionTarget::Wifi {
@@ -702,6 +761,8 @@ impl eframe::App for OpenCamoApp {
                         if (self.client.is_some() || self.test_mode_active)
                             && flat_button(ui, "Desconectar", false).clicked()
                         {
+                            // Pause auto-connect when user manually disconnects
+                            self.auto_connect_lan = false;
                             self.disconnect_all();
                         }
                     });
