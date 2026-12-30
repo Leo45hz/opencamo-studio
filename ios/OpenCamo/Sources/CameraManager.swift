@@ -21,7 +21,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     @Published var resolutionLabel: String = "1920x1080"
     @Published var fps: Int = 60
     @Published var actualFps: Float = 0.0
-    @Published var bitrateMbps: Int = 14
+    @Published var bitrateMbps: Int = 24
     @Published var codec: VideoCodecType = .h264
     @Published var hdr10Bit: Bool = false
     @Published var dimScreen: Bool = false
@@ -33,7 +33,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private var targetWidth: Int = 1920
     private var targetHeight: Int = 1080
     private var targetFps: Int = 60
-    private var targetBitrateMbps: Int = 14
+    private var targetBitrateMbps: Int = 24
     private var targetCodec: VideoCodecType = .h264
     private var targetHdr10Bit: Bool = false
     private var currentZoom: Float = 1.0
@@ -47,7 +47,8 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private var wbTemp: Float = 5600.0
     private var wbTint: Float = 0.0
     private var torchLevel: Float = 0.0
-    private var stabilization: String = "standard"
+    // Default stabilization OFF so iOS does NOT crop 20% of the sensor or add 3 frames of buffer!
+    private var stabilization: String = "off"
     private var orientation: String = "landscape_right"
 
     // FPS tracking
@@ -158,8 +159,9 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         currentLensId = startLens
 
         videoOutput.alwaysDiscardsLateVideoFrames = true
+        // Use standard Rec.709 VideoRange (420v) — prevents crushed blacks/washed contrast and matches VideoToolbox & FFmpeg natively!
         videoOutput.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         ]
         videoOutput.setSampleBufferDelegate(self, queue: sampleQueue)
         if session.canAddOutput(videoOutput) {
@@ -285,7 +287,7 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
                 self.session.beginConfiguration()
                 let pixelFmt = self.targetHdr10Bit
                     ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                    : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 self.videoOutput.videoSettings = [
                     kCVPixelBufferPixelFormatTypeKey as String: pixelFmt
                 ]
@@ -495,20 +497,35 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
             }
             if !supportsFps { continue }
 
-            var score = 0
-            if Int(dims.width) == width && Int(dims.height) == height {
-                score += 1000
-            } else {
-                let diff = abs(Int(dims.width) - width) + abs(Int(dims.height) - height)
-                score -= diff
-            }
-
             let mediaSubType = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
             let is10Bit = (mediaSubType == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+            let is420v = (mediaSubType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            let is420f = (mediaSubType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+            if !is10Bit && !is420v && !is420f { continue }
+
+            var score = 0
+            if Int(dims.width) == width && Int(dims.height) == height {
+                score += 5000
+            } else {
+                let diff = abs(Int(dims.width) - width) + abs(Int(dims.height) - height)
+                score -= diff * 2
+            }
+
+            // CRITICAL FIX FOR 3x ZOOM BUG:
+            // Modern 48MP iPhones expose narrow-FOV center-cropped 1080p/4K formats (~24-35 deg FOV)
+            // alongside full-sensor wide-FOV binned formats (~68-78 deg FOV)!
+            // Strongly reward the widest physical `videoFieldOfView` and `isVideoBinned` so 1x is 100% TRUE FULL SENSOR FOV!
+            score += Int(fmt.videoFieldOfView * 25.0)
+            if width <= 1920 && fmt.isVideoBinned {
+                score += 400
+            }
+
             if hdr10Bit && is10Bit {
-                score += 200
-            } else if !hdr10Bit && !is10Bit {
-                score += 100
+                score += 600
+            } else if !hdr10Bit && is420v {
+                score += 500
+            } else if !hdr10Bit && is420f {
+                score += 250
             }
 
             if score > bestScore {
@@ -521,6 +538,9 @@ final class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         do {
             try device.lockForConfiguration()
             device.activeFormat = chosen
+            // Always restore natural 1.0x optical FOV after format switch unless user zoomed in
+            let targetZ = max(device.minAvailableVideoZoomFactor, min(CGFloat(self.currentZoom), device.activeFormat.videoMaxZoomFactor))
+            device.videoZoomFactor = targetZ
             if let range = chosen.videoSupportedFrameRateRanges.first(where: {
                 $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
             }) ?? chosen.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {

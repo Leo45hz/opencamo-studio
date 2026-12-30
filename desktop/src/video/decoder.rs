@@ -240,16 +240,12 @@ fn spawn_ffmpeg_decoder(
     }
 
     cmd.args(["-f", codec.ffmpeg_format(), "-i", "pipe:0"]);
-    // Output RGB24 (3 bytes/px instead of 4 bytes/px RGBA = 25% less pipe traffic!)
-    cmd.args([
-        "-vf",
-        &format!("scale={width}:{height}:flags=fast_bilinear"),
-        "-pix_fmt",
-        "rgb24",
-        "-f",
-        "rawvideo",
-        "pipe:1",
-    ]);
+    // Preserve exact aspect ratio (never stretch portrait/4:3) & use crisp bicubic when scaling is needed
+    // (1:1 pixel pass-through when input already matches width x height!).
+    let vf = format!(
+        "scale=w={width}:h={height}:force_original_aspect_ratio=decrease:flags=bicubic,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+    );
+    cmd.args(["-vf", &vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())

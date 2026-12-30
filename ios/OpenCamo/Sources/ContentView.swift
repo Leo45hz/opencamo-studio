@@ -7,8 +7,10 @@ struct CameraPreviewView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
+        view.backgroundColor = .black
         view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
+        // Use .resizeAspect so the iPhone screen shows the TRUE 100% uncropped 16:9 frame sent to PC!
+        view.previewLayer.videoGravity = .resizeAspect
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         view.addGestureRecognizer(tap)
         return view

@@ -55,16 +55,29 @@ impl ResolutionPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum ConnectMode {
+    Usb,
+    Lan,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedConfig {
     last_ip: String,
+    #[serde(default = "default_lan_mode")]
+    connect_mode: ConnectMode,
     adjustments: ImageAdjustments,
+}
+
+fn default_lan_mode() -> ConnectMode {
+    ConnectMode::Lan
 }
 
 impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
             last_ip: "192.168.1.177".to_string(),
+            connect_mode: ConnectMode::Lan,
             adjustments: ImageAdjustments::default(),
         }
     }
@@ -73,6 +86,7 @@ impl Default for PersistedConfig {
 pub struct OpenCamoApp {
     usb_monitor: UsbMonitor,
     lan_discovery: LanDiscovery,
+    connect_mode: ConnectMode,
     manual_ip: String,
     client: Option<StreamClient>,
     telemetry: Arc<RwLock<DeviceTelemetry>>,
@@ -154,6 +168,7 @@ impl OpenCamoApp {
         Self {
             usb_monitor: UsbMonitor::start(),
             lan_discovery: LanDiscovery::start(),
+            connect_mode: cfg.connect_mode,
             manual_ip: cfg.last_ip,
             client: None,
             telemetry: Arc::new(RwLock::new(DeviceTelemetry::default())),
@@ -173,8 +188,7 @@ impl OpenCamoApp {
             res_preset: ResolutionPreset::Fhd1080,
             target_fps: 60,
             target_codec: VideoCodec::H264,
-            // 14 Mbps smooth CBR eliminates Wi-Fi airtime bursts & stutters
-            target_bitrate_mbps: 14.0,
+            target_bitrate_mbps: 24.0,
             hdr_10bit: false,
             iphone_zoom: 1.0,
             focus_mode: "auto".to_string(),
@@ -187,7 +201,8 @@ impl OpenCamoApp {
             wb_temp: 5600.0,
             wb_tint: 0.0,
             torch_level: 0.0,
-            stabilization: "standard".to_string(),
+            // Off by default so 1x uses 100% full uncropped sensor FOV (no 20% stabilization zoom!)
+            stabilization: "off".to_string(),
             orientation: "landscape_right".to_string(),
             dim_screen: false,
 
@@ -212,6 +227,7 @@ impl OpenCamoApp {
     fn persist_now(&self) {
         let _ = save_config(&PersistedConfig {
             last_ip: self.manual_ip.trim().to_string(),
+            connect_mode: self.connect_mode,
             adjustments: self.adjustments.clone(),
         });
     }
@@ -269,6 +285,9 @@ impl OpenCamoApp {
                     codec: Some(self.target_codec),
                     bitrate_mbps: Some(self.target_bitrate_mbps.round() as u32),
                     hdr_10bit: Some(self.hdr_10bit),
+                    zoom: Some(self.iphone_zoom),
+                    stabilization: Some(self.stabilization.clone()),
+                    orientation: Some(self.orientation.clone()),
                     request_keyframe: Some(true),
                     ..Default::default()
                 });
@@ -342,7 +361,8 @@ impl OpenCamoApp {
                 .transport_label
                 .starts_with("USB");
             if is_usb {
-                if let Some(dev) = self.usb_monitor.state.read().devices.first().cloned() {
+                let maybe_dev = self.usb_monitor.state.read().devices.first().cloned();
+                if let Some(dev) = maybe_dev {
                     self.connect_target(ConnectionTarget::Usb {
                         device_id: dev.device_id,
                         serial: dev.serial_number,
@@ -518,10 +538,18 @@ impl eframe::App for OpenCamoApp {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("LAN 100% Local · 0 Internet · Baja Latencia")
+                        RichText::new("4K 60 FPS · Natural 1:1")
                             .size(11.5)
                             .color(WIN_TEXT_MUTED),
                     );
+                    ui.add_space(12.0);
+
+                    if header_pill_toggle(ui, &mut self.connect_mode, ConnectMode::Usb, "Cable USB") {
+                        self.persist_now();
+                    }
+                    if header_pill_toggle(ui, &mut self.connect_mode, ConnectMode::Lan, "Red Local (IP)") {
+                        self.persist_now();
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let test_lbl = if self.test_mode_active {
@@ -571,78 +599,112 @@ impl eframe::App for OpenCamoApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // --- A) Direct Offline LAN IP Section ---
-                    ui.label(
-                        RichText::new("IP LAN:")
-                            .font(FontId::new(12.0, semibold()))
-                            .color(WIN_TEXT_SEC),
-                    );
-                    let ip_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.manual_ip)
-                            .desired_width(132.0)
-                            .hint_text("192.168.1.177")
-                            .margin(Margin::symmetric(8, 5)),
-                    );
-                    let enter = ip_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let usb = self.usb_monitor.state.read().clone();
 
-                    if accent_button(ui, "Conectar IP", Vec2::new(98.0, 28.0)).clicked() || enter {
-                        let ip = self.manual_ip.trim().to_string();
-                        self.connect_target(ConnectionTarget::Lan { addr: ip });
-                    }
+                    match self.connect_mode {
+                        ConnectMode::Usb => {
+                            if accent_button(ui, "⚡ Conectar USB", Vec2::new(124.0, 28.0)).clicked() {
+                                if let Some(dev) = usb.devices.first() {
+                                    self.connect_target(ConnectionTarget::Usb {
+                                        device_id: dev.device_id,
+                                        serial: dev.serial_number.clone(),
+                                        port: DEFAULT_TCP_PORT,
+                                    });
+                                } else {
+                                    // Try live query immediately on click
+                                    match crate::usb::list_usb_devices() {
+                                        Ok(devs) if !devs.is_empty() => {
+                                            let dev = &devs[0];
+                                            self.connect_target(ConnectionTarget::Usb {
+                                                device_id: dev.device_id,
+                                                serial: dev.serial_number.clone(),
+                                                port: DEFAULT_TCP_PORT,
+                                            });
+                                        }
+                                        Ok(_) => self.set_toast(
+                                            "No se detecta iPhone por USB — conecta el cable y confía en esta PC",
+                                        ),
+                                        Err(e) => self.set_toast(format!("Servicio USB Apple: {e}")),
+                                    }
+                                }
+                            }
 
-                    // One-shot manual LAN scan button (NEVER runs on a periodic timer!)
-                    let is_scanning = self.lan_discovery.scanning.load(Ordering::Relaxed);
-                    if !stats.connected {
-                        let scan_lbl = if is_scanning { "Buscando…" } else { "Buscar IP" };
-                        if flat_button(ui, scan_lbl, false).clicked() && !is_scanning {
-                            self.lan_discovery
-                                .trigger_one_shot_scan(Some(self.manual_ip.clone()));
-                        }
-
-                        // Discovered LAN chips (click to populate & connect!)
-                        let found: Vec<_> = self
-                            .lan_discovery
-                            .devices
-                            .read()
-                            .values()
-                            .cloned()
-                            .collect();
-                        for d in found.iter().take(2) {
-                            let chip = format!("{}", d.ip);
-                            if flat_button(ui, &chip, false).clicked() {
-                                self.manual_ip = d.ip.to_string();
-                                self.connect_target(ConnectionTarget::Lan {
-                                    addr: format!("{}:{}", d.ip, d.port),
-                                });
+                            if let Some(dev) = usb.devices.first() {
+                                let short_s = &dev.serial_number[..dev.serial_number.len().min(12)];
+                                ui.label(
+                                    RichText::new(format!("iPhone listo por cable ({short_s}…)"))
+                                        .size(12.0)
+                                        .color(WIN_OK),
+                                );
+                            } else if !usb.service_available {
+                                ui.label(
+                                    RichText::new("Driver USB de Apple inactivo (abre iTunes / Dispositivos Apple)")
+                                        .size(12.0)
+                                        .color(WIN_WARN),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Enchufa el iPhone por cable USB y abre OpenCamo")
+                                        .size(12.0)
+                                        .color(WIN_TEXT_SEC),
+                                );
                             }
                         }
-                    }
+                        ConnectMode::Lan => {
+                            if accent_button(ui, "Conectar IP", Vec2::new(104.0, 28.0)).clicked() {
+                                let ip = self.manual_ip.trim().to_string();
+                                self.connect_target(ConnectionTarget::Lan { addr: ip });
+                            }
 
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("|").color(WIN_DIVIDER));
-                    ui.add_space(6.0);
+                            let ip_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.manual_ip)
+                                    .desired_width(142.0)
+                                    .hint_text("192.168.1.177")
+                                    .margin(Margin::symmetric(8, 5)),
+                            );
+                            if ip_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let ip = self.manual_ip.trim().to_string();
+                                self.connect_target(ConnectionTarget::Lan { addr: ip });
+                            }
 
-                    // --- B) Dedicated USB Cable Button (Always visible & tidy right beside LAN!) ---
-                    let usb = self.usb_monitor.state.read().clone();
-                    if let Some(dev) = usb.devices.first() {
-                        let usb_active = stats.connected && stats.transport_label.starts_with("USB");
-                        if flat_button(
-                            ui,
-                            if usb_active { "⚡ USB Conectado" } else { "⚡ Conectar USB" },
-                            usb_active,
-                        )
-                        .clicked()
-                        {
-                            self.connect_target(ConnectionTarget::Usb {
-                                device_id: dev.device_id,
-                                serial: dev.serial_number.clone(),
-                                port: DEFAULT_TCP_PORT,
-                            });
+                            let is_scanning = self.lan_discovery.scanning.load(Ordering::Relaxed);
+                            if !stats.connected {
+                                let scan_lbl = if is_scanning { "Buscando…" } else { "Buscar IP" };
+                                if flat_button(ui, scan_lbl, false).clicked() && !is_scanning {
+                                    self.lan_discovery
+                                        .trigger_one_shot_scan(Some(self.manual_ip.clone()));
+                                }
+
+                                let found: Vec<_> = self
+                                    .lan_discovery
+                                    .devices
+                                    .read()
+                                    .values()
+                                    .cloned()
+                                    .collect();
+                                for d in found.iter().take(2) {
+                                    let chip = format!("📱 {}", d.ip);
+                                    if flat_button(ui, &chip, false).clicked() {
+                                        self.manual_ip = d.ip.to_string();
+                                        self.connect_target(ConnectionTarget::Lan {
+                                            addr: format!("{}:{}", d.ip, d.port),
+                                        });
+                                    }
+                                }
+                            }
+
+                            // Quick USB shortcut right beside LAN whenever cable is attached!
+                            if let Some(dev) = usb.devices.first() {
+                                if flat_button(ui, "⚡ Usar USB", false).clicked() {
+                                    self.connect_mode = ConnectMode::Usb;
+                                    self.connect_target(ConnectionTarget::Usb {
+                                        device_id: dev.device_id,
+                                        serial: dev.serial_number.clone(),
+                                        port: DEFAULT_TCP_PORT,
+                                    });
+                                }
+                            }
                         }
-                    } else {
-                        ui.add_enabled_ui(false, |ui| {
-                            let _ = flat_button(ui, "USB sin cable", false);
-                        });
                     }
 
                     if stats.connected || self.test_mode_active {
@@ -950,7 +1012,35 @@ impl eframe::App for OpenCamoApp {
 
 impl OpenCamoApp {
     fn render_camera_inspector(&mut self, ui: &mut egui::Ui, tel: &DeviceTelemetry) {
-        section_title(ui, "Lente físico");
+        ui.horizontal(|ui| {
+            section_title(ui, "Lente físico");
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if flat_button(ui, "1× Original Natural", false).clicked() {
+                    self.selected_lens = "wide".to_string();
+                    self.iphone_zoom = 1.0;
+                    self.stabilization = "off".to_string();
+                    self.focus_mode = "auto".to_string();
+                    self.exposure_mode = "auto".to_string();
+                    self.exposure_bias = 0.0;
+                    self.wb_mode = "auto".to_string();
+                    self.adjustments = ImageAdjustments::default();
+                    self.active_preset_name = "Natural (Defecto)".to_string();
+                    self.sync_adjustments_to_worker();
+                    self.send_cmd(CameraControlCommand {
+                        lens_id: Some("wide".to_string()),
+                        zoom: Some(1.0),
+                        stabilization: Some("off".to_string()),
+                        focus_mode: Some("auto".to_string()),
+                        exposure_mode: Some("auto".to_string()),
+                        exposure_bias: Some(0.0),
+                        wb_mode: Some("auto".to_string()),
+                        request_keyframe: Some(true),
+                        ..Default::default()
+                    });
+                    self.set_toast("Restaurado a 1× Original Natural sin recorte");
+                }
+            });
+        });
         ui.horizontal_wrapped(|ui| {
             for lens in &tel.lenses {
                 let sel = self.selected_lens == lens.id;
@@ -1313,13 +1403,42 @@ impl OpenCamoApp {
         if minimal_toggle_row(ui, "Stream SRT directo a OBS", None, &mut srt_on) {
             self.set_obs_output(srt_on);
         }
-        if srt_on {
-            let url = format!("srt://127.0.0.1:{}?mode=caller&latency=20", self.obs_port);
-            if flat_button(ui, "Copiar URL SRT", false).clicked() {
-                ctx.copy_text(url);
-                self.set_toast("URL SRT copiada");
-            }
-        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Encoder SRT").size(11.5).color(WIN_TEXT_SEC));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("min_obs_enc")
+                    .selected_text(self.obs_encoder.label())
+                    .width(185.0)
+                    .show_ui(ui, |ui| {
+                        for enc in [
+                            ObsEncoder::NvencH264,
+                            ObsEncoder::NvencHevc,
+                            ObsEncoder::X264Cpu,
+                        ] {
+                            ui.selectable_value(&mut self.obs_encoder, enc, enc.label());
+                        }
+                    });
+            });
+        });
+        let obs_br = format!("{:.0} Mbps", self.obs_bitrate_mbps);
+        inline_slider(
+            ui,
+            "Bitrate SRT",
+            &obs_br,
+            &mut self.obs_bitrate_mbps,
+            8.0..=80.0,
+            false,
+        );
+        let url = format!("srt://127.0.0.1:{}?mode=caller&latency=20", self.obs_port);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&url).monospace().size(10.5).color(WIN_ACCENT));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if flat_button(ui, "Copiar URL", false).clicked() {
+                    ctx.copy_text(url);
+                    self.set_toast("URL SRT copiada");
+                }
+            });
+        });
 
         divider_h(ui);
         ui.horizontal(|ui| {

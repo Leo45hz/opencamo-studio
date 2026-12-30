@@ -10,7 +10,7 @@ final class HardwareEncoder {
     private(set) var width: Int32 = 1920
     private(set) var height: Int32 = 1080
     private(set) var fps: Int = 60
-    private(set) var bitrateMbps: Int = 14
+    private(set) var bitrateMbps: Int = 24
     private(set) var codec: VideoCodecType = .hevc
     private(set) var hdr10Bit: Bool = false
 
@@ -130,18 +130,18 @@ final class HardwareEncoder {
 
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        if #available(iOS 14.5, *) {
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
-        }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
-        // 4-second GOP avoids periodic Wi-Fi keyframe airtime spikes while on-demand IDR handles connects/seeks
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * 4) as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 4.0 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * 3) as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 3.0 as CFNumber)
+
+        // Explicit Rec.709 color tagging for accurate, natural Apple Camera skin tones & contrast
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCMFormatDescriptionColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCMFormatDescriptionTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)
 
         let bps = bitrateMbps * 1_000_000
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
-        // Tight 1.25x CBR cap prevents keyframe micro-bursts from stalling router Wi-Fi queues
-        let bytesPerSec = (bps / 8) * 5 / 4
+        let bytesPerSec = (bps / 8) * 3 / 2
         let limits: [CFNumber] = [bytesPerSec as CFNumber, 1 as CFNumber]
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
 
